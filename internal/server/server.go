@@ -715,6 +715,12 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 			return nil, err
 		}
 	}
+	// A sleeping Mac's reset guard lives with its runner. Do not start
+	// recovery or write a fresh file over state we could not read.
+	runners := openMacOSRuns(cfg.DataDir)
+	if runners.storageError != nil {
+		return nil, fmt.Errorf("reading macos-runs.json: %w", runners.storageError)
+	}
 	features, err := loadCatalogue()
 	if err != nil {
 		return nil, err
@@ -756,7 +762,7 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 		st.db.Close()
 		return nil, err
 	}
-	s := &Server{cfg: cfg, store: st, reports: rep, catalogue: features, installScript: installLine, installLabScript: installLabLine, installOpen: installOpen, installLabOpen: installLabOpen, log: logger, ctx: ctx, devs: map[string]*dev{}, cancels: map[string]context.CancelFunc{}, cancelWhy: map[string]string{}, callers: callers, perfWake: make(chan struct{}, 1), docs: make(chan docsJob, 8)}
+	s := &Server{cfg: cfg, macos: runners, store: st, reports: rep, catalogue: features, installScript: installLine, installLabScript: installLabLine, installOpen: installOpen, installLabOpen: installLabOpen, log: logger, ctx: ctx, devs: map[string]*dev{}, cancels: map[string]context.CancelFunc{}, cancelWhy: map[string]string{}, callers: callers, perfWake: make(chan struct{}, 1), docs: make(chan docsJob, 8)}
 	s.start = s.now()
 	s.passes = newWebPasses(cfg.WebPassKeys, logger, time.Now())
 	opened, err := st.liveAt()
@@ -890,6 +896,7 @@ func New(ctx context.Context, cfg Config, logger *log.Logger) (*Server, error) {
 		}
 	}
 	s.cancelDroppedMacOSRuns()
+	s.restoreFleetGuards()
 	s.seedMacHandles()
 	s.adoptReleases()
 	s.publishPerf()
@@ -1261,6 +1268,7 @@ var webRoutes = []webRoute{
 	{route: "POST /api/my-macs/{name}/limit", area: inFleet, says: "Limit one's own Mac to Qualification. It asks twice.", takes: confirmBody{}, gives: oneOf{formAsked{}, formDone{}}},
 	{route: "POST /api/my-macs/{name}/remove-limit", area: inFleet, says: "End the Limit taken on the site.", gives: formDone{}},
 	{route: "POST /api/me/globe", area: inFleet, says: "Set or remove the signed-in M team member's own location and GitHub portrait, independent of Macs and Leases.", takes: globeProfile{}, gives: formDone{}},
+	{route: "POST /api/macs/{name}/boot", area: inFleet, says: "Restart a consenting Lab-owned Mac into the other OS under the Maintainer's own Lease.", takes: fleetBootBody{}, gives: formDone{}},
 	{route: "POST /api/macs/{name}/globe", area: inFleet, says: "Set or clear a Fleet location and GitHub avatar for this enrollment, by its Volunteer or a Maintainer for a Lab-owned Mac.", takes: globeBody{}, gives: formDone{}},
 	{route: "POST /api/macs/{name}/window", area: inFleet, says: "An Admin's change of a Volunteer's Mac's Availability window, as the Mac's page makes it: device_id is the enrollment the page showed, and a Mac enrolled again since is not changed.", takes: macWindowBody{}, gives: formDone{}, refuses: "Maintainer"},
 	{route: "POST /api/my-macs/{name}/window", area: inFleet, says: "Set one's own Mac's weekly Availability window: always, closed, or custom days and hours.", takes: availabilityBody{}, gives: formDone{}},

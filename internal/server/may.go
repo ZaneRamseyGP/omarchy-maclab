@@ -166,6 +166,7 @@ const (
 	uploadForAct      actKind = "an upload for a job on the Mac"
 	agentUploadAct    actKind = "a file the Mac adds to its job"
 	configAct         actKind = "the Mac's kernel config, for a build"
+	fleetBootAct      actKind = "a Fleet restart"
 	globeAct          actKind = "the city and portrait on Fleet"
 	ownMacAct         actKind = "the Volunteer's controls of their Mac"
 	windowAct         actKind = "a change to the Availability window"
@@ -359,6 +360,7 @@ var macActs = map[string]actKind{
 
 	"POST /api/macs/{name}/hard-reset": resetAct,
 
+	"POST /api/macs/{name}/boot":   fleetBootAct,
 	"POST /api/macs/{name}/globe":  globeAct,
 	"POST /api/macs/{name}/window": windowAct,
 	"GET /api/boot":                bootAct,
@@ -574,6 +576,12 @@ func (s *Server) mayLocked(who actor, v *dev, a act) error {
 
 func (s *Server) underLock(who actor, v *dev, a act) error {
 	switch a.kind {
+	case resetAct, execAct, execHeldAct, execSentAct, agentUpdateAct, scheduleAct:
+		if v != nil && v.switchingLocked() {
+			return refuse(409, "Wait for the Fleet restart to finish.")
+		}
+	}
+	switch a.kind {
 	case execAct:
 		if err := s.fenceLocked(v, who.Person, fenceExec, a.unleased); err != nil {
 			return err
@@ -672,6 +680,9 @@ func (s *Server) underLock(who actor, v *dev, a act) error {
 	case bootAct:
 		return s.fenceLocked(v, who.Person, fenceJobs, nil)
 	case resetAct:
+		if (who.lab == labLadder || who.lab == labIdleReset) && v.macOSGuardedLocked() {
+			return refuse(409, "macOS is protected from automatic resets")
+		}
 		switch who.lab {
 		case labLadder:
 			// The recovery ladder brings a Mac back whoever holds it.
@@ -738,6 +749,13 @@ func (s *Server) underLock(who actor, v *dev, a act) error {
 		}
 	case agentUploadAct:
 		return s.mayDoLocked(who.as, v, actUpload)
+	case fleetBootAct:
+		if v.forgotten || v.d.State == api.StateLeft || v.d.IsVolunteer() || who.Blocked || !who.isMaintainer() || who.AccountID == 0 {
+			return refuse(403, "Only a Maintainer can switch a Lab-owned Mac.")
+		}
+		if l := v.liveLeaseLocked(); l == nil || l.Extended || l.AccountID != who.AccountID {
+			return refuse(409, "Hold your own current Lease to restart this Mac.")
+		}
 	case globeAct:
 		if v.forgotten || v.d.State == api.StateLeft || v.d.ID != a.enrollment || a.enrollment == "" || who.Blocked || who.AccountID == 0 {
 			return errNotTheirs
@@ -924,6 +942,9 @@ func (n needsLease) Unwrap() error { return n.error }
 // no baseline takes no Lease: its first baseline is Admin's to run, or the
 // lab's. Caller holds v.mu.
 func (s *Server) fenceLocked(v *dev, p Person, f fenced, unleased *bool) error {
+	if v.switchingLocked() {
+		return refuse(409, "Wait for the Fleet restart to finish.")
+	}
 	if !p.OnMTeam() {
 		return refuse(403, "%s on a Mac is for the M team and Maintainers", f.what)
 	}

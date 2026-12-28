@@ -82,7 +82,7 @@ export function usePlayback(macs: GlobeMac[], observed: string, view: View) {
       light(!health);
       filter(undefined);
     },
-    isolate,
+    isolate: at !== undefined && (isolate === "macos" || isolate === "switching") ? undefined : isolate,
     filter,
     days,
     changeRange,
@@ -139,7 +139,7 @@ export function HealthKey({ mode, fleet, select }: { mode: Playback; fleet: Glob
       </button>
       {statuses.map(
         (h) =>
-          (h !== "unknown" || counts.has(h) || h === mode.isolate) && (
+          (!["unknown", "macos", "switching"].includes(h) || counts.has(h) || h === mode.isolate) && (
             <button
               key={h}
               data-health={h}
