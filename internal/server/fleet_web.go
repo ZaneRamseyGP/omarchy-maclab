@@ -224,13 +224,22 @@ func (s *Server) fleetCharts(out *macsShown, c caller, playback bool) error {
 	out.Latency = bootLatency{now.Add(-30 * 24 * time.Hour), now, []macBoots{}}
 	for _, r := range out.Rows {
 		for _, slot := range r.Slots {
-			for _, row := range slot.Macs {
+			for i := range slot.Macs {
+				row := &slot.Macs[i]
 				v := s.dev(row.Name)
 				if v == nil {
+					row.Globe = nil
 					continue
 				}
 				spans := macIntervals{row.Name, []fleetInterval{}}
 				v.mu.Lock()
+				// A replacement can take the same name between macsOf and
+				// this lookup. Never attach its history to the old pin.
+				if v.forgotten || v.d.State == api.StateLeft || v.d.ID != row.enrollmentID {
+					v.mu.Unlock()
+					row.Globe = nil
+					continue
+				}
 				v.observeLocked(s.now())
 				id := v.d.ID
 				if playback && row.Globe != nil {
@@ -245,6 +254,16 @@ func (s *Server) fleetCharts(out *macsShown, c caller, playback bool) error {
 					}
 				}
 				v.mu.Unlock()
+				if row.Globe != nil {
+					if err := s.globeActivity(row.Globe, row.Name, id, row.Job, c, now); err != nil {
+						return err
+					}
+					if !playback {
+						if err := s.store.globeJoined(row.Globe, id); err != nil {
+							return err
+						}
+					}
+				}
 				if playback && row.Globe != nil {
 					if err := s.store.globeRecords(row.Globe, id, now.Add(-mapTable.retention), now); err != nil {
 						return err
@@ -282,17 +301,7 @@ func (s *Server) fleetBoots(boots *macBoots, id string, c caller, from, to time.
 		if err := rows.Scan(&created, &b.Job, &b.Seconds, &compare, &published); err != nil {
 			return err
 		}
-		j := api.Job{ID: b.Job, DeviceID: id, Spec: api.JobSpec{Device: boots.Name}}
-		if compare {
-			j.Spec.Compare = &api.CompareSpec{}
-			if published != nil {
-				var at time.Time
-				if err := at.UnmarshalText([]byte(*published)); err == nil {
-					j.Result.Compare = &api.CompareResult{Published: &at}
-				}
-			}
-		}
-		if s.seesJob(c, &j) {
+		if s.visibleFleetJob(c, b.Job, id, boots.Name, compare, published) {
 			b.Time = time.Unix(0, created).UTC()
 			boots.Samples = append(boots.Samples, b)
 		}
