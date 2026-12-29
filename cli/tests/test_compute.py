@@ -225,6 +225,26 @@ class CollectTest(unittest.TestCase):
         line = "aurora-g15 292400000.gpu: T6030 G15S: cores enabled per cluster: [9, 9]"
         self.assertEqual(FakeMac(log=line).compute_snapshot()["gpu"]["log"], [line])
 
+    def test_aurora_multiline_core_masks_are_one_gpu_message(self):
+        header = "aurora 28a600000.gpu: Core masks: "
+        log = header + "[\n    0xfffff,\n    0x0,\n    0x0,\n]\n"
+        log += "[    1.696822] aurora-g15 292400000.gpu: Core masks: [\r\n    0X1F\r\n]\r\n"
+        log += header + "[0xfffff, 0x0, 0x0]\n"
+
+        self.assertEqual(FakeMac(log=log).compute_snapshot()["gpu"]["log"], [
+            header + "[0xfffff, 0x0, 0x0]",
+            "aurora-g15 292400000.gpu: Core masks: [0X1F]",
+        ])
+
+    def test_aurora_masks_do_not_collect_unrelated_continuations(self):
+        header = "aurora 28a600000.gpu: Core masks: ["
+        log = "another device: Core masks: [\n    0x123,\n]\n"
+        log += header + "\n    0x456,\nother message\n]\n"
+        log += header + "\n    0x789,\n"
+        log += "aurora 28a600000.gpu: ready\n"
+
+        self.assertEqual(FakeMac(log=log).compute_snapshot()["gpu"]["log"], [header, "aurora 28a600000.gpu: ready"])
+
     def test_a_dmesg_fallback_loses_its_time_stamps(self):
         self.assertEqual(compute._kernel_lines("[    4.123456] ane_t6021 284000000.ane: loaded\n", compute.LOG_ANE, 5), ["ane_t6021 284000000.ane: loaded"])
 
