@@ -63,7 +63,11 @@ ANE_DEVICE = re.compile(r"[0-9a-f]+\.([A-Za-z0-9_-]*ane[A-Za-z0-9_-]*)")
 CONFIG_OPTION = re.compile(r"(?:# )?CONFIG_(?:DRM_ACCEL\w*|\w*_ANE\w*|APPLE_(?:DART|SART|RTKIT\w*|MBOX)|RUST_APPLE_RTKIT)\b")
 # A driver's own line ("ane_t6021 284000000.ane: ..."), a line about its device ("platform 284000000.ane: ...") or the DRM registration.
 LOG_ANE = re.compile(r"(?i)^(?:apple[-_])?ane\w*\s|\b[0-9a-f]+\.(?:dart-)?ane\b|\bInitialized ane\b|dart-ane")
-LOG_GPU = re.compile(r"(?i)\b(?:asahi|agx|honeykrisp)\b")
+# Aurora also names the kernel, so match only its GPU device and DRM registration.
+LOG_GPU = re.compile(
+    r"(?i)\b(?:asahi|agx|honeykrisp)\b|^aurora(?:-g[0-9]+)?\s+[0-9a-f]+\.gpu:"
+    r"|^\[drm\] Initialized aurora(?:-g[0-9]+)?\b.*\b[0-9a-f]+\.gpu\b"
+)
 # The GPU driver's page-table and register-map lines are noise for this check.
 LOG_GPU_NOISE = re.compile(r"IO map|MMU:|page table")
 DMESG_PREFIX = re.compile(r"^\[\s*[\d.]+\]\s*")
