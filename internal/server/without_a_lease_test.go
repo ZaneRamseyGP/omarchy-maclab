@@ -2,13 +2,19 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
+	"os"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/omacom/omarchy-maclab/internal/api"
+	"github.com/omacom/omarchy-maclab/internal/mesa"
 )
 
 // Only Admin acts on a Mac without a Lease (ADR 0008): on a free Mac, never
@@ -166,25 +172,575 @@ func TestAdminIsBoundByAnothersLeaseAndAVolunteersLevelAndWindow(t *testing.T) {
 	l.wantUnleasedLines("refusals")
 }
 
-// No baseline, no Lease: the first baseline of a Lab-owned Mac is Admin's,
-// and a Maintainer is told so.
-func TestTheFirstBaselineOfALabOwnedMacIsAdmins(t *testing.T) {
+// No baseline, no Lease: any Maintainer may run the first baseline of a
+// Lab-owned Mac that has none, without a Lease; it is logged and posted to the
+// Lab group with their handle. Once it passes, the Mac takes a Lease, and any
+// later baseline needs the person's own Lease. An M team member who is not a
+// Maintainer stays refused.
+func TestAMaintainerRunsTheFirstBaselineOfALabOwnedMacWithoutALease(t *testing.T) {
 	l := newLab(t, true)
 	l.waitDevice(func(d api.Device) bool { return d.BootID != "" })
-	admin := l.admin()
-	const words = "sim-mac has not passed its baseline yet, so it takes no Lease: its first baseline is Admin's to run"
-	if code, _, body := l.submitAs(harnessToken, api.JobSpec{Baseline: true}); code != http.StatusForbidden || !strings.Contains(body, words) {
-		t.Fatalf("a Maintainer's first baseline: %d %s", code, body)
+	grace := l.addMaintainer("", "grace")
+	l.removeMaintainer("grace")
+	if err := l.s.store.setMark(testAccount("grace"), "m_team", true); err != nil {
+		t.Fatal(err)
 	}
+
 	if r, body := l.as(harnessToken, "POST", "/api/devices/sim-mac/lease", api.LeaseRequest{Holder: "ada@laptop"}); r.StatusCode != http.StatusConflict || !strings.Contains(body, "takes no Lease") {
 		t.Fatalf("a Lease on a Mac with no baseline: %s %s", r.Status, body)
 	}
-	code, id, body := l.submitAs(admin.Token, api.JobSpec{Baseline: true})
-	if code != http.StatusOK {
-		t.Fatalf("Admin's first baseline: %d %s", code, body)
+	if code, _, body := l.submitAs(grace.Token, api.JobSpec{Baseline: true}); code != http.StatusForbidden {
+		t.Fatalf("an M team member's first baseline: %d %s", code, body)
 	}
-	l.expect(l.wait(id, 60*time.Second), api.OutcomePass)
+	l.wantUnleasedLines("refusals")
+
+	code, id, body := l.submitAs(harnessToken, api.JobSpec{Baseline: true})
+	if code != http.StatusOK {
+		t.Fatalf("a Maintainer's first baseline: %d %s", code, body)
+	}
+	j := l.wait(id, 60*time.Second)
+	l.expect(j, api.OutcomePass)
+	if !j.WithoutLease {
+		t.Errorf("the first baseline job was not marked WithoutLease")
+	}
+	l.wantUnleasedLines("a Maintainer's first baseline", "ada queued job "+id+" on sim-mac without a Lease.")
+	if !strings.Contains(l.logs.String(), "sim-mac: @ada queued job "+id+" on sim-mac without a Lease") {
+		t.Errorf("labd's log does not keep a Maintainer's first baseline without a Lease:\n%s", l.logs.String())
+	}
+
+	// Now the Mac has a baseline: it takes a Lease, and a later baseline
+	// without one is refused.
 	l.leased()
+	l.giveBack()
+	if code, _, body := l.submitAs(harnessToken, api.JobSpec{Baseline: true}); code != http.StatusForbidden || !strings.Contains(body, "@ada needs their own Lease on sim-mac for jobs: `lab lease sim-mac`") {
+		t.Fatalf("a Maintainer's later baseline without a Lease: %d %s", code, body)
+	}
+	l.wantUnleasedLines("later baseline refusal", "ada queued job "+id+" on sim-mac without a Lease.")
+}
+
+// Only a plain first baseline of a Lab-owned Mac opens up: exec, other jobs
+// (including baseline combined with scripts, kernels, crash, Mesa, source,
+// recovery policy or installed runs), boot, resets, promotion, sign-in,
+// watching, agent-update, and a Volunteer's Mac's first baseline stay refused.
+func TestNothingElseOpensUpOnAnUnbaselinedLabOwnedMac(t *testing.T) {
+	l := sightLab(t, labConfig{})
+	l.waitDevice(func(d api.Device) bool { return d.BootID != "" })
+	v := l.s.dev("sim-mac")
+	ada := actorFor(Person{AccountID: testAccount(harnessMaintainer), Handle: harnessMaintainer, Maintainer: true})
+
+	scriptSHA := l.artifact("#!/bin/sh\necho hi\n")
+	kernelSHA := l.artifact("krel=7.2-sneaky behavior=ok")
+	mesaSHA := l.artifact("mesa")
+	vkSHA := l.artifact("vulkan")
+	for _, helper := range []string{mesa.GLProbeSHA, mesa.VKProbeSHA} {
+		if err := os.WriteFile(l.s.artifactPath(helper), []byte("helper"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v.mu.Lock()
+	v.d.Facts.MesaStaged, v.d.Facts.GUIUser, v.d.Facts.AgentVersion = true, "tester", "99.0.0"
+	v.mu.Unlock()
+
+	const wantHint = "sim-mac has not passed its baseline yet, so it takes no Lease: run its first baseline first (`lab baseline sim-mac`)"
+	const wantPlainHint = "sim-mac has not passed its baseline yet, so it takes no Lease: run its first baseline first, without extra flags or overrides (`lab baseline sim-mac`)"
+	checkHint := func(what string, code int, body string, wantCode int) {
+		t.Helper()
+		if code != wantCode || !strings.Contains(body, wantHint) || strings.Contains(body, "Admin's to run") {
+			t.Errorf("%s: got %d %q, want %d containing %q", what, code, body, wantCode, wantHint)
+		}
+	}
+	checkPlainHint := func(what string, code int, body string, wantCode int) {
+		t.Helper()
+		if code != wantCode || !strings.Contains(body, wantPlainHint) || strings.Contains(body, "Admin's to run") {
+			t.Errorf("%s: got %d %q, want %d containing %q", what, code, body, wantCode, wantPlainHint)
+		}
+	}
+
+	// lab exec
+	r, body := l.as(harnessToken, "POST", "/api/devices/sim-mac/exec", api.ExecArgs{Command: "id"})
+	checkHint("lab exec", r.StatusCode, body, http.StatusConflict)
+
+	// Non-baseline jobs and sneaky Baseline:true + extra job fields
+	mesaSpec := &api.MesaSpec{Mode: api.MesaStaged, Packages: []api.MesaPackage{
+		{Name: "mesa-aurora", SHA256: mesaSHA}, {Name: "vulkan-aurora", SHA256: vkSHA},
+	}}
+	for name, spec := range map[string]api.JobSpec{
+		"normal kernel job":        {Kernel: kernelSHA},
+		"crash test":               {Crash: "panic"},
+		"recovery policy job":      {RecoveryMode: api.RecoveryNetworkOnly},
+		"baseline + script":        {Baseline: true, Tests: []api.TestSpec{{Name: "t", Script: scriptSHA}}},
+		"baseline + kernel":        {Baseline: true, Kernel: kernelSHA},
+		"baseline + crash":         {Baseline: true, Crash: "panic"},
+		"baseline + mesa":          {Baseline: true, Mesa: mesaSpec},
+		"baseline + source":        {Baseline: true, Source: "https://github.com/omacom/linux-aurora"},
+		"baseline + recovery_mode": {Baseline: true, RecoveryMode: api.RecoveryNetworkOnly},
+		"baseline + cmdline":       {Baseline: true, Cmdline: "debug"},
+		"baseline + verbose boot":  {Baseline: true, VerboseBoot: true},
+		"baseline + publish":       {Baseline: true, Publish: true},
+		"baseline + omt_allow":     {Baseline: true, OMTAllow: []string{"gpu.vulkan"}},
+		"baseline + bench":         {Baseline: true, Tests: []api.TestSpec{{Name: omtTest, Builtin: omtTest, Bench: &api.BenchRun{}}}},
+	} {
+		code, _, body := l.submitAs(harnessToken, spec)
+		if spec.Baseline {
+			checkPlainHint(name, code, body, http.StatusForbidden)
+		} else {
+			checkHint(name, code, body, http.StatusForbidden)
+		}
+	}
+
+	// Mesa endpoint
+	r, body = l.as(harnessToken, "POST", "/api/mesa/jobs", api.JobSpec{Device: "sim-mac", Mesa: mesaSpec})
+	checkHint("mesa endpoint", r.StatusCode, body, http.StatusForbidden)
+
+	// Installed run (with and without Baseline: true)
+	if code, _, body := l.submitAs(harnessToken, api.JobSpec{InstalledManifest: sha256Hex("manifest")}); code != http.StatusConflict || !strings.Contains(body, "has not passed a baseline yet") {
+		t.Errorf("installed run: got %d %q, want 409", code, body)
+	}
+	if code, _, body := l.submitAs(harnessToken, api.JobSpec{Baseline: true, InstalledManifest: sha256Hex("manifest")}); code != http.StatusBadRequest {
+		t.Errorf("baseline + installed run: got %d %q, want 400", code, body)
+	}
+
+	// Boot flow
+	if err := l.s.may(ada, v, toBoot); err == nil || !strings.Contains(err.Error(), wantHint) {
+		t.Errorf("toBoot: got %v, want %q", err, wantHint)
+	}
+
+	// Hard reset (not Needs hands) and Proving reset
+	r, body = l.as(harnessToken, "POST", "/api/devices/sim-mac/reset", nil)
+	checkHint("hard reset", r.StatusCode, body, http.StatusForbidden)
+	r, body = l.as(harnessToken, "POST", "/api/devices/sim-mac/reset?prove=left", nil)
+	checkHint("proving reset", r.StatusCode, body, http.StatusForbidden)
+
+	// Promotion
+	r, body = l.as(harnessToken, "POST", "/api/installed/9.9/promote", map[string]any{"device": "sim-mac", "job": "j1", "confirm": true})
+	checkHint("promote", r.StatusCode, body, http.StatusForbidden)
+
+	// lab sign-in
+	if err := l.s.may(ada, v, toSignIn); err == nil || !strings.Contains(err.Error(), wantHint) {
+		t.Errorf("toSignIn: got %v, want %q", err, wantHint)
+	}
+
+	// Watching: screenshot, live journal, live stream
+	r, body = l.as(harnessToken, "POST", "/api/devices/sim-mac/screenshot", nil)
+	checkHint("screenshot", r.StatusCode, body, http.StatusConflict)
+	r, body = l.as(harnessToken, "GET", "/api/devices/sim-mac/logs?source=kernel&lines=10", nil)
+	checkHint("logs", r.StatusCode, body, http.StatusConflict)
+	if err := l.s.may(ada, v, toStreamLive); err == nil || !strings.Contains(err.Error(), wantHint) {
+		t.Errorf("toStreamLive: got %v, want %q", err, wantHint)
+	}
+
+	// Agent update
+	r, body = l.as(harnessToken, "POST", "/api/devices/sim-mac/agent-update", nil)
+	if r.StatusCode != http.StatusForbidden {
+		t.Errorf("agent-update: got %d %q, want 403", r.StatusCode, body)
+	}
+
+	l.wantUnleasedLines("nothing opened up")
+
+	// A Volunteer's Mac with no baseline is unchanged: refused for Maintainer.
+	vl := newLabWith(t, labConfig{volunteer: true})
+	vl.waitDevice(func(d api.Device) bool { return d.BootID != "" })
+	if code, _, body := vl.submitAs(harnessToken, api.JobSpec{Baseline: true}); code != http.StatusForbidden || !strings.Contains(body, "the lab runs its first baseline") {
+		t.Errorf("Volunteer's Mac first baseline by Maintainer: %d %s", code, body)
+	}
+}
+
+// A Maintainer's first baseline is checked both when queued and when it
+// starts: it starts when the Mac comes ready still needing a baseline, and is
+// cancelled if the Mac gained a baseline or the person lost Maintainer before
+// start.
+func TestAMaintainersFirstBaselineQueuedThenStartedAndCancelledIfBaselinedOrDemoted(t *testing.T) {
+	// Case 1: queued while the Mac is held, then starts and passes.
+	l := newLab(t, true)
+	l.waitDevice(func(d api.Device) bool { return d.BootID != "" })
+	v := l.s.dev("sim-mac")
+	proceed := make(chan struct{})
+	reached := make(chan struct{}, 1)
+	v.mu.Lock()
+	v.beforeSend = func() {
+		select {
+		case reached <- struct{}{}:
+		default:
+		}
+		<-proceed
+	}
+	v.mu.Unlock()
+
+	code, id, body := l.submitAs(harnessToken, api.JobSpec{Baseline: true})
+	if code != http.StatusOK {
+		t.Fatalf("queueing first baseline: %d %s", code, body)
+	}
+	<-reached
+	close(proceed)
+	l.expect(l.wait(id, 60*time.Second), api.OutcomePass)
+
+	// Case 2: queued while KnownGood == "", then KnownGood is set before start -> cancelled at startsLocked.
+	l2 := newLab(t, true)
+	l2.waitDevice(func(d api.Device) bool { return d.BootID != "" })
+	v2 := l2.s.dev("sim-mac")
+	v2.mu.Lock()
+	v2.beforeSend = func() {
+		v2.mu.Lock()
+		v2.d.KnownGood = "7.2.0-already-baselined"
+		v2.mu.Unlock()
+	}
+	v2.mu.Unlock()
+	code, id2, body := l2.submitAs(harnessToken, api.JobSpec{Baseline: true})
+	if code != http.StatusOK {
+		t.Fatalf("queueing first baseline (case 2): %d %s", code, body)
+	}
+	j2 := l2.wait(id2, 30*time.Second)
+	if j2.Outcome != api.OutcomeCanceled || !strings.Contains(j2.Summary, "holds no Lease on sim-mac") {
+		t.Fatalf("first baseline whose Mac gained a baseline before start: %s %q", j2.Outcome, j2.Summary)
+	}
+
+	// Case 3: queued by a Maintainer who is demoted before start -> cancelled at startsLocked.
+	l3 := newLab(t, true)
+	l3.waitDevice(func(d api.Device) bool { return d.BootID != "" })
+	v3 := l3.s.dev("sim-mac")
+	bob := l3.addMaintainer("", "bob")
+	v3.mu.Lock()
+	v3.beforeSend = func() {
+		if err := l3.s.setMaintainer(testAccount("bob"), false); err != nil {
+			t.Errorf("demoting bob: %v", err)
+		}
+	}
+	v3.mu.Unlock()
+	code, id3, body := l3.submitAs(bob.Token, api.JobSpec{Baseline: true})
+	if code != http.StatusOK {
+		t.Fatalf("queueing first baseline (case 3): %d %s", code, body)
+	}
+	j3 := l3.wait(id3, 30*time.Second)
+	if j3.Outcome != api.OutcomeCanceled || !strings.Contains(j3.Summary, "holds no Lease on sim-mac") {
+		t.Fatalf("first baseline whose Maintainer was demoted before start: %s %q", j3.Outcome, j3.Summary)
+	}
+}
+
+// After a failed first baseline, the Mac still has no baseline, so a
+// Maintainer is offered Retry on the job's page and can retry it (via Retry
+// or a new submission) without a Lease. Once a retry passes, Retry is no
+// longer offered or accepted without a Lease.
+func TestAMaintainerCanRetryAFailedFirstBaselineWithoutALease(t *testing.T) {
+	l := newLab(t, true)
+	l.waitDevice(func(d api.Device) bool { return d.BootID != "" })
+	bob := l.addMaintainer("", "bob")
+	l.addMaintainer("", "grace")
+	l.removeMaintainer("grace")
+	if err := l.s.store.setMark(testAccount("grace"), "m_team", true); err != nil {
+		t.Fatal(err)
+	}
+
+	l.sim.SetKnownGoodHook(func(string) error { return errors.New("boom") })
+	code, failedID, body := l.submitAs(harnessToken, api.JobSpec{Baseline: true})
+	if code != http.StatusOK {
+		t.Fatalf("first baseline submit: %d %s", code, body)
+	}
+	failed := l.wait(failedID, 60*time.Second)
+	if failed.Outcome == api.OutcomePass {
+		t.Fatalf("expected failed first baseline, got pass")
+	}
+	if d := l.s.dev("sim-mac").snapshot(); d.KnownGood != "" {
+		t.Fatalf("failed first baseline set KnownGood=%q", d.KnownGood)
+	}
+
+	adaActor := actorFor(Person{AccountID: testAccount(harnessMaintainer), Handle: harnessMaintainer, Maintainer: true})
+	graceActor := actorFor(Person{AccountID: testAccount("grace"), Handle: "grace", MTeam: true})
+	if offers := l.s.jobOffers(adaActor, failed); !offers.Retry {
+		t.Fatalf("Maintainer was not offered Retry on a failed first baseline: %+v", offers)
+	}
+	if offers := l.s.jobOffers(graceActor, failed); offers.Retry {
+		t.Fatalf("M team member was offered Retry on a failed first baseline: %+v", offers)
+	}
+
+	// Clear the fault and let another Maintainer retry the failed first baseline.
+	l.sim.SetKnownGoodHook(nil)
+	r, retryBody := l.as(bob.Token, "POST", "/api/jobs/"+failedID+"/retry", nil)
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("Maintainer retrying failed first baseline: %s %s", r.Status, retryBody)
+	}
+	var retried api.Job
+	if err := json.Unmarshal([]byte(retryBody), &retried); err != nil {
+		t.Fatalf("decoding retried job: %v (%s)", err, retryBody)
+	}
+	passed := l.wait(retried.ID, 60*time.Second)
+	l.expect(passed, api.OutcomePass)
+	l.wantUnleasedLines("failed first baseline + retry",
+		"ada queued job "+failedID+" on sim-mac without a Lease.",
+		"bob queued job "+retried.ID+" on sim-mac without a Lease.",
+	)
+
+	// Once passed, Retry without a Lease is neither offered nor accepted.
+	if offers := l.s.jobOffers(adaActor, passed); offers.Retry {
+		t.Fatalf("Maintainer was still offered Retry without a Lease after baseline passed: %+v", offers)
+	}
+	if r, body := l.as(harnessToken, "POST", "/api/jobs/"+passed.ID+"/retry", nil); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("retrying a passed baseline without a Lease: %s %s", r.Status, body)
+	}
+}
+
+// When a later baseline after a kernel update clears KnownGood under a Lease
+// (rerecordKnownGood) and fails, the Lease still fences other Maintainers
+// while held; once that Lease ends, KnownGood is empty and any Maintainer may
+// re-baseline the free Lab-owned Mac without a Lease.
+func TestAMaintainerCanRebaselineAfterFailedLaterBaselineClearsKnownGood(t *testing.T) {
+	const updated = "7.2.11-good"
+	l := newLab(t, true)
+	l.baseline()
+	bob := l.addMaintainer("", "bob")
+
+	l.sim.SetDefaultKernel(updated)
+	l.sim.Reboot()
+	l.waitDevice(func(d api.Device) bool { return d.Kernel == updated && d.State == api.StateReady })
+
+	l.leased()
+	l.sim.SetKnownGoodHook(func(string) error { return nil })
+	code, failedID, body := l.submitAs(harnessToken, api.JobSpec{Baseline: true})
+	if code != http.StatusOK {
+		t.Fatalf("later baseline under Lease: %d %s", code, body)
+	}
+	failed := l.wait(failedID, 60*time.Second)
+	l.expect(failed, api.OutcomeInfra)
+	if d := l.s.dev("sim-mac").snapshot(); d.KnownGood != "" {
+		t.Fatalf("expected KnownGood cleared after failed rerecordKnownGood baseline, got %q", d.KnownGood)
+	}
+
+	// While ada's Lease is still held, bob is still fenced even though KnownGood == "".
+	if code, _, body := l.submitAs(bob.Token, api.JobSpec{Baseline: true}); code != http.StatusConflict || !strings.Contains(body, "leased by ada") {
+		t.Fatalf("bob's baseline while ada holds Lease with empty KnownGood: %d %s", code, body)
+	}
+
+	// Once ada's Lease ends, bob can run a plain baseline without a Lease.
+	l.giveBack()
+	l.sim.SetKnownGoodHook(nil)
+	l.waitDevice(func(d api.Device) bool { return d.Kernel == updated && d.BootID != "" })
+	code, recoveryID, body := l.submitAs(bob.Token, api.JobSpec{Baseline: true})
+	if code != http.StatusOK {
+		t.Fatalf("bob's recovery baseline without a Lease: %d %s", code, body)
+	}
+	passed := l.wait(recoveryID, 60*time.Second)
+	l.expect(passed, api.OutcomePass)
+	if !passed.WithoutLease {
+		t.Errorf("recovery baseline was not marked WithoutLease")
+	}
+	if d := l.s.dev("sim-mac").snapshot(); d.KnownGood != updated {
+		t.Fatalf("recovery baseline recorded KnownGood=%q, want %q", d.KnownGood, updated)
+	}
+	l.wantUnleasedLines("recovery baseline after cleared KnownGood",
+		"bob queued job "+recoveryID+" on sim-mac without a Lease.")
+}
+
+// Two Maintainers submitting a first baseline at the same time: exactly one
+// is queued, the other is told a first baseline is already in progress, and
+// only one unleased line is posted.
+func TestTwoMaintainersSubmittingFirstBaselineAtOnce(t *testing.T) {
+	l := newLab(t, true)
+	l.waitDevice(func(d api.Device) bool { return d.BootID != "" })
+	v := l.s.dev("sim-mac")
+	bob := l.addMaintainer("", "bob")
+
+	proceed := make(chan struct{})
+	v.mu.Lock()
+	v.beforeSend = func() { <-proceed }
+	v.mu.Unlock()
+
+	type res struct {
+		who  string
+		code int
+		id   string
+		body string
+	}
+	start := make(chan struct{})
+	out := make([]res, 2)
+	var wg sync.WaitGroup
+	for i, m := range []struct{ who, token string }{{harnessMaintainer, harnessToken}, {"bob", bob.Token}} {
+		wg.Add(1)
+		go func(i int, who, token string) {
+			defer wg.Done()
+			<-start
+			code, id, body := l.submitAs(token, api.JobSpec{Baseline: true})
+			out[i] = res{who, code, id, body}
+		}(i, m.who, m.token)
+	}
+	close(start)
+	wg.Wait()
+
+	var okRes, dupRes res
+	for _, r := range out {
+		switch r.code {
+		case http.StatusOK:
+			okRes = r
+		case http.StatusConflict:
+			dupRes = r
+		default:
+			t.Fatalf("unexpected status from %s: %d %s", r.who, r.code, r.body)
+		}
+	}
+	if okRes.id == "" || dupRes.code != http.StatusConflict {
+		t.Fatalf("want one 200 and one 409, got %+v", out)
+	}
+	if !strings.Contains(dupRes.body, "already has job "+okRes.id+" in progress") {
+		t.Fatalf("second Maintainer's refusal: %q, want mention of %s", dupRes.body, okRes.id)
+	}
+	l.wantUnleasedLines("one unleased line for two concurrent first baselines",
+		okRes.who+" queued job "+okRes.id+" on sim-mac without a Lease.")
+
+	close(proceed)
+	l.expect(l.wait(okRes.id, 60*time.Second), api.OutcomePass)
+}
+
+// termsWait still blocks a Maintainer's first baseline. Uses a server with no
+// live check-in loop so decideTerms cannot clear the manually set defensive
+// guard on a Lab-owned Mac.
+func TestFirstBaselineRespectsTermsWait(t *testing.T) {
+	l := rolesLab(t, func(c *Config) { c.AliveWindow, c.OfflineAfter = time.Hour, time.Hour })
+	v := l.lrMac("desk-mac", "j313", func(d *api.Device) { d.KnownGood = "" })
+	v.mu.Lock()
+	v.termsWait = true
+	v.mu.Unlock()
+
+	ravi := actorFor(Person{AccountID: maintainerID, Handle: "ravi", Maintainer: true})
+	var unleased bool
+	err := l.s.may(ravi, v, toTakeJob(&api.JobSpec{Device: "desk-mac", Baseline: true}).noting(&unleased))
+	if statusOf(err) != http.StatusConflict || err == nil || !strings.Contains(err.Error(), termsWaitingLine("desk-mac")) {
+		t.Fatalf("first baseline during termsWait: %d %v", statusOf(err), err)
+	}
+	if unleased {
+		t.Fatalf("termsWait refusal marked unleased")
+	}
+}
+
+// Every field of api.JobSpec and api.TestSpec must be explicitly classified
+// as allowed or refused by isPlainBaseline. Adding a field to either struct
+// breaks this test until isPlainBaseline and this table account for it.
+func TestIsPlainBaselineClassifiesEverySpecField(t *testing.T) {
+	allowedJob := map[string]bool{
+		"Device":         true,
+		"Holder":         true,
+		"Baseline":       true,
+		"BootTimeoutSec": true,
+		"Tests":          true,
+	}
+	refusedJob := map[string]bool{
+		"RecoveryTransaction": true,
+		"RecoveryMode":        true,
+		"Kernel":              true,
+		"Source":              true,
+		"Config":              true,
+		"Build":               true,
+		"Cmdline":             true,
+		"CmdlineBase":         true,
+		"CmdlineStrip":        true,
+		"VerboseBoot":         true,
+		"Crash":               true,
+		"Publish":             true,
+		"OMTAllow":            true,
+		"InstalledManifest":   true,
+		"Mesa":                true,
+		"MacOS":               true,
+		"Compare":             true,
+		"Performance":         true,
+	}
+	allowedTest := map[string]bool{
+		"Name":         true,
+		"Builtin":      true,
+		"TimeoutSec":   true,
+		"GUI":          true,
+		"SkipOnScreen": true,
+	}
+	refusedTest := map[string]bool{
+		"Script":          true,
+		"RequireWatchdog": true,
+		"Identity":        true,
+		"Payload":         true,
+		"Bench":           true,
+	}
+
+	nonZero := func(ft reflect.Type) reflect.Value {
+		switch ft.Kind() {
+		case reflect.String:
+			return reflect.ValueOf("x").Convert(ft)
+		case reflect.Bool:
+			return reflect.ValueOf(true).Convert(ft)
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			v := reflect.New(ft).Elem()
+			v.SetInt(1)
+			return v
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			v := reflect.New(ft).Elem()
+			v.SetUint(1)
+			return v
+		case reflect.Slice:
+			return reflect.MakeSlice(ft, 1, 1)
+		case reflect.Pointer:
+			return reflect.New(ft.Elem())
+		default:
+			t.Fatalf("unsupported field kind %s (%s); extend nonZero in this test", ft.Kind(), ft)
+			return reflect.Value{}
+		}
+	}
+
+	jt := reflect.TypeOf(api.JobSpec{})
+	for i := range jt.NumField() {
+		f := jt.Field(i)
+		switch {
+		case allowedJob[f.Name]:
+			spec := api.JobSpec{Device: "sim-mac", Holder: "ada", Baseline: true, BootTimeoutSec: 300, Tests: []api.TestSpec{omtSpec()}}
+			if !isPlainBaseline(&spec) {
+				t.Errorf("plain baseline with allowed field %s rejected", f.Name)
+			}
+		case refusedJob[f.Name]:
+			spec := api.JobSpec{Device: "sim-mac", Baseline: true}
+			reflect.ValueOf(&spec).Elem().Field(i).Set(nonZero(f.Type))
+			if isPlainBaseline(&spec) {
+				t.Errorf("isPlainBaseline accepted JobSpec.%s without a Lease", f.Name)
+			}
+		default:
+			t.Errorf("api.JobSpec.%s is not classified in TestIsPlainBaselineClassifiesEverySpecField", f.Name)
+		}
+	}
+	for name := range allowedJob {
+		if _, ok := jt.FieldByName(name); !ok {
+			t.Errorf("stale allowedJob entry %s", name)
+		}
+	}
+	for name := range refusedJob {
+		if _, ok := jt.FieldByName(name); !ok {
+			t.Errorf("stale refusedJob entry %s", name)
+		}
+	}
+
+	tt := reflect.TypeOf(api.TestSpec{})
+	for i := range tt.NumField() {
+		f := tt.Field(i)
+		switch {
+		case allowedTest[f.Name]:
+			ts := api.TestSpec{Name: omtTest, Builtin: omtTest, TimeoutSec: 900, GUI: true, SkipOnScreen: true}
+			if !isPlainBaseline(&api.JobSpec{Device: "sim-mac", Baseline: true, Tests: []api.TestSpec{ts}}) {
+				t.Errorf("plain baseline with allowed TestSpec.%s rejected", f.Name)
+			}
+		case refusedTest[f.Name]:
+			ts := api.TestSpec{Name: omtTest, Builtin: omtTest}
+			reflect.ValueOf(&ts).Elem().Field(i).Set(nonZero(f.Type))
+			if isPlainBaseline(&api.JobSpec{Device: "sim-mac", Baseline: true, Tests: []api.TestSpec{ts}}) {
+				t.Errorf("isPlainBaseline accepted TestSpec.%s without a Lease", f.Name)
+			}
+		default:
+			t.Errorf("api.TestSpec.%s is not classified in TestIsPlainBaselineClassifiesEverySpecField", f.Name)
+		}
+	}
+	for name := range allowedTest {
+		if _, ok := tt.FieldByName(name); !ok {
+			t.Errorf("stale allowedTest entry %s", name)
+		}
+	}
+	for name := range refusedTest {
+		if _, ok := tt.FieldByName(name); !ok {
+			t.Errorf("stale refusedTest entry %s", name)
+		}
+	}
+	if isPlainBaseline(&api.JobSpec{Device: "sim-mac", Baseline: true, Tests: []api.TestSpec{{Name: "x", Builtin: "other"}}}) {
+		t.Errorf("isPlainBaseline accepted non-omt builtin test")
+	}
 }
 
 // labd started on the live data as the old rule left it: a person's queued

@@ -269,7 +269,7 @@ func newMCP(c *client.Client) *mcp.Server {
 		Device  string `json:"device"`
 		WaitSec int    `json:"wait_sec,omitempty"`
 	}
-	mcp.AddTool(s, &mcp.Tool{Name: "lab_baseline", Description: "Baseline a newly enrolled Mac (Maintainers): proves the one-shot boot selects and clears, records baseline dmesg. Required once before other jobs. A Mac with no baseline takes no Lease, so a Lab-owned Mac's first baseline is Admin's."},
+	mcp.AddTool(s, &mcp.Tool{Name: "lab_baseline", Description: "Baseline a newly enrolled Mac (Maintainers): proves the one-shot boot selects and clears, records baseline dmesg. Required once before other jobs. A Mac with no baseline takes no Lease, so any Maintainer may run a Lab-owned Mac's baseline without one. That is its first baseline, or the next one after a later baseline failed. A Mac that has a baseline needs your own Lease."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, a waitDev) (*mcp.CallToolResult, any, error) {
 			return submitAndWait(ctx, c, api.JobSpec{Device: a.Device, Baseline: true, Holder: who}, a.WaitSec, text)
 		})
@@ -419,7 +419,7 @@ func newMCP(c *client.Client) *mcp.Server {
 		Device     string `json:"device"`
 		TTLMinutes int    `json:"ttl_minutes,omitempty" jsonschema:"default 240, the lab's 4 hours; a Maintainer may ask for up to 1440"`
 	}
-	mcp.AddTool(s, &mcp.Tool{Name: "lab_lease", Description: "Take a Lease on a Mac so only you act on it until it ends, 4 hours by default. Jobs, lab_exec, lab_reset, Promotion and the Mac's screen and journal need your own Lease, a Maintainer's too; only Admin acts on a free Mac without one. Others are refused while you hold it. A job already running finishes first. Calling it again renews the Lease: it ends 4 hours from then. A 409 saying a Mac is leased by someone else means wait for it to end or use another Mac; one naming a Configuration already held means an M team member holds one Mac of each Configuration. A warning in the answer is for the person to read."},
+	mcp.AddTool(s, &mcp.Tool{Name: "lab_lease", Description: "Take a Lease on a Mac so only you act on it until it ends, 4 hours by default. Jobs, lab_exec, lab_reset, Promotion and the Mac's screen and journal need your own Lease, a Maintainer's too; on a free Mac only Admin acts without one (plus a Maintainer's plain baseline on a Lab-owned Mac with no Known-good kernel). Others are refused while you hold it. A job already running finishes first. Calling it again renews the Lease: it ends 4 hours from then. A 409 saying a Mac is leased by someone else means wait for it to end or use another Mac; one naming a Configuration already held means an M team member holds one Mac of each Configuration. A warning in the answer is for the person to read."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, a leaseArg) (*mcp.CallToolResult, any, error) {
 			l, err := c.Lease(ctx, a.Device, who, time.Duration(max(a.TTLMinutes, 0))*time.Minute)
 			return text(l), nil, err

@@ -75,8 +75,8 @@ const usage = `lab: run kernels and tests on the Macs of Omarchy Mac Lab
                                       the Mac, after its install.sh, good for 1 hour; then labd's macOS runs reach it
   lab macos at-mac <mac>              you are at the Attended Mac whose macOS run waits for a person: labd boots
                                       macOS, and you type its password and log in
-  lab baseline <device>               prove the one-shot boot works; required once per Mac. A Lab-owned
-                                      Mac's first is Admin's: a Mac with no baseline takes no Lease
+  lab baseline <device>               prove the one-shot boot works; required once per Mac. Any Maintainer
+                                      may run a Lab-owned Mac's first baseline without a Lease
   lab build <github-url> --device <mac> | --config <file>   build a kernel from a repo, branch, commit or PR URL (reused if built before)
   lab package <recipe-dir> [--commit <github-url>] [--pkgrel 11.14] [-o dir]
                                       build release packages from a PKGBUILD recipe with makepkg, as the release machine does
@@ -115,7 +115,8 @@ const usage = `lab: run kernels and tests on the Macs of Omarchy Mac Lab
   lab lease <device> [--ttl 4h] | lab release <device> [--force [--why "…"]]
                                       take a Lease on a Mac, for 4 hours unless --ttl says otherwise (a Maintainer
                                       up to 24h). Jobs, exec, a reset, Promotion and a Mac's screen and journal
-                                      need your own, a Maintainer's too; only Admin acts on a free Mac without one.
+                                      need your own, a Maintainer's too; on a free Mac only Admin acts without one
+                                      (plus a Maintainer's plain baseline on a Lab-owned Mac with no Known-good kernel).
                                       Running it again renews the Lease: it ends 4 hours from then.
                                       An M team member holds one Mac of each Configuration. Only you release
                                       your Lease; --force ends another person's (Maintainers), and is recorded
