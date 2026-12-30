@@ -199,3 +199,60 @@ func TestCoverageRefreshAndWithdrawal(t *testing.T) {
 	clock.Advance(24 * time.Hour)
 	wait(func() bool { return read() == next.Format(time.RFC3339) })
 }
+
+func TestCoverageStartupNodes(t *testing.T) {
+	m := api.ModelSupport{
+		Board: "j604", Name: "MacBook Pro",
+		Configurations: []api.ModelConfiguration{{CPUCores: 10, GPUCores: 10, Bin: "full"}},
+	}
+	edge := api.ChannelKernel{
+		Channel: "edge", Kernel: "kernel", Version: "1", SHA256: "archive", Aura: "1.0.0b21.3-1", StartupRules: true,
+		Trees: []api.BoardFile{{Board: "j604", GPU: "listed", Display: "startup", WiFi: "startup-14", Sleep: "startup-14"}},
+	}
+	q := reconcileCoverage([]api.ModelSupport{m}, []api.ChannelKernel{edge})
+	if len(q.Items) != 1 {
+		t.Fatalf("expected 1 task, got %+v", q)
+	}
+	var got []string
+	for _, g := range q.Items[0].Gaps {
+		got = append(got, g.Feature)
+	}
+	if !slices.Equal(got, []string{"gpu", "dcp"}) {
+		t.Fatalf("startup must count as enabled and startup-14 as a kernel gap: got %v", got)
+	}
+
+	// Conditional HDMI-only display (startup-hdmi) stays a kernel gap, not an unconditional testing task.
+	edge.Trees[0].Display = "startup-hdmi"
+	q = reconcileCoverage([]api.ModelSupport{m}, []api.ChannelKernel{edge})
+	got = nil
+	for _, g := range q.Items[0].Gaps {
+		got = append(got, g.Feature)
+	}
+	if !slices.Equal(got, []string{"gpu"}) {
+		t.Fatalf("startup-hdmi must stay a kernel gap: got %v", got)
+	}
+	edge.Trees[0].Display = "startup"
+
+	// Startup-enabled sleep must produce the three hands-on sleep gaps.
+	edge.Trees[0].Sleep = "startup"
+	q = reconcileCoverage([]api.ModelSupport{m}, []api.ChannelKernel{edge})
+	got = nil
+	for _, g := range q.Items[0].Gaps {
+		got = append(got, g.Feature)
+	}
+	if !slices.Equal(got, []string{"gpu", "dcp", "sleep.lid-suspend", "s2idle", "deep"}) {
+		t.Fatalf("startup sleep gaps: got %v", got)
+	}
+
+	// Same kernel archive with different startup states (e.g. different aura
+	// versions across channels) must not collapse onto one channel's tree.
+	stable := api.ChannelKernel{
+		Channel: "stable", Kernel: "kernel", Version: "1", SHA256: "archive",
+		Trees: []api.BoardFile{{Board: "j604", GPU: "disabled", Display: "disabled", WiFi: "disabled", Sleep: "disabled"}},
+	}
+	edge.Trees[0] = api.BoardFile{Board: "j604", GPU: "disabled", Display: "startup", WiFi: "disabled", Sleep: "disabled"}
+	q = reconcileCoverage([]api.ModelSupport{m}, []api.ChannelKernel{stable, edge})
+	if len(q.Items) != 1 || !slices.Equal(q.Items[0].Channels, []string{"edge"}) || len(q.Items[0].Gaps) != 1 || q.Items[0].Gaps[0].Feature != "dcp" {
+		t.Fatalf("expected edge-only startup display gap when stable disables it: %+v", q.Items)
+	}
+}

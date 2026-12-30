@@ -4534,6 +4534,10 @@ components:
           type: string
         Checked:
           type: string
+        Aura:
+          type: string
+        StartupRules:
+          type: boolean
         Stale:
           type: boolean
         Trees:
@@ -4546,6 +4550,7 @@ components:
         - Kernel
         - SHA256
         - Checked
+        - StartupRules
         - Stale
         - Trees
       additionalProperties: false

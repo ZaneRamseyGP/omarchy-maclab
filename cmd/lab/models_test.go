@@ -24,10 +24,17 @@ func modelsLab(t *testing.T) *client.Client {
 		{Feature: "deep", State: "logged", Measurement: "9 s", Sources: []string{"late"}},
 	}}
 	data := api.ModelsData{Today: "2026-12-31", Agreement: 2,
-		Channels: []api.ChannelKernel{{Channel: "edge", Version: "22", Kernel: "k", Stale: true, Trees: []api.BoardFile{
-			{Board: "j313", SoC: "t8103", GPU: "disabled", Display: "listed", WiFi: "listed"},
-			{Board: "j293", SoC: "different", GPU: "listed"},
-		}}},
+		Channels: []api.ChannelKernel{
+			{Channel: "edge", Version: "22", Kernel: "k", Aura: "1.0.0b21.3-1", StartupRules: true, Stale: true, Trees: []api.BoardFile{
+				{Board: "j313", SoC: "t8103", GPU: "disabled", Display: "startup", WiFi: "listed"},
+				{Board: "j514m", SoC: "t6034", GPU: "startup-14", Display: "startup-14", WiFi: "listed", Sleep: "disabled"},
+				{Board: "j775c", SoC: "t6050", GPU: "startup", Display: "startup-hdmi", WiFi: "startup"},
+				{Board: "j293", SoC: "different", GPU: "listed"},
+			}},
+			{Channel: "stable", Version: "11", Kernel: "k11", Aura: "1.0.0b18.r20261203-2", StartupRules: false, Trees: []api.BoardFile{
+				{Board: "j313", SoC: "t8103", GPU: "disabled", Display: "disabled", WiFi: "listed"},
+			}},
+		},
 		Support: []api.ModelSupport{
 			{Board: "j313", SoC: "t8103", Name: "MacBook Air", Bin: "mixed",
 				History: []api.ModelPoint{early, late},
@@ -43,6 +50,8 @@ func modelsLab(t *testing.T) *client.Client {
 				},
 				Runs: []api.ModelRun{{ID: "early", Day: early.Day, Verified: true, CoreEvidence: api.CoreEvidence{CPUCores: 8, GPUCores: 7, CPUSource: "frequency-scaling", GPUSource: "fleet"}}, {ID: "late", Day: late.Day}, {ID: "unrelated", Day: late.Day}}},
 			{Board: "j293", SoC: "t8103", Name: "MacBook Pro", Bin: "full", ReferenceSince: "2026-12-07"},
+			{Board: "j514m", SoC: "t6034", Name: "MacBook Pro (14-inch, M3 Max, 2023)", Bin: "binned"},
+			{Board: "j775c", SoC: "t6050", Name: "Mac Studio (M5 Max, 2026)", Bin: "full"},
 			{Board: "j457", Name: "iMac", Bin: "binned"},
 		},
 	}
@@ -65,11 +74,16 @@ func TestModelsExport(t *testing.T) {
 		return out
 	}
 	out := query(modelArgs{Family: "macbook", Details: true})
-	if out.Channel != "edge" || out.Release == nil || !out.Release.Stale || out.Total != 2 || out.WithReports != 1 || out.Count != 2 {
+	if out.Channel != "edge" || out.Release == nil || !out.Release.Stale || out.Release.Aura != "1.0.0b21.3-1" || !out.Release.StartupRules || out.Total != 3 || out.WithReports != 1 || out.Count != 3 {
 		t.Fatalf("wrong scope %+v", out)
 	}
+	if st := query(modelArgs{Channel: "stable", Board: "j313"}); st.Release == nil || st.Release.Aura != "1.0.0b18.r20261203-2" || st.Release.StartupRules {
+		t.Fatalf("expected unaudited stable aura fallback metadata: %+v", st.Release)
+	} else if raw, err := json.Marshal(st.Release); err != nil || !strings.Contains(string(raw), `"startup_rules":false`) {
+		t.Fatalf("startup_rules=false must serialize explicitly in JSON: %s %v", raw, err)
+	}
 	row := out.Models[0]
-	if row.Kernel["gpu"] != "disabled" || row.Kernel["wifi"] != "enabled" || row.Tests["gpu"].State != "works" ||
+	if row.Kernel["gpu"] != "disabled" || row.Kernel["dcp"] != "startup" || row.Kernel["wifi"] != "enabled" || row.Tests["gpu"].State != "works" ||
 		len(row.Tests) != 1 || len(row.Runs) != 1 || row.Runs[0].ID != "early" || row.Runs[0].CPUSource != "frequency-scaling" || row.Runs[0].GPUSource != "fleet" {
 		t.Fatalf("device tree settings or package evidence mixed: %+v", row)
 	}
@@ -81,14 +95,14 @@ func TestModelsExport(t *testing.T) {
 		t.Fatalf("historical view %+v", past)
 	}
 	all := query(modelArgs{Channel: "all", Gap: "untested", Family: "macbook"})
-	if all.Total != 2 || all.WithReports != 1 || all.Count != 1 || !all.Models[0].ReferenceOnly {
+	if all.Total != 3 || all.WithReports != 1 || all.Count != 2 || !all.Models[0].ReferenceOnly {
 		t.Fatalf("unreported boards %+v", all)
 	}
 	for _, tc := range []struct {
 		args  modelArgs
 		board string
 	}{
-		{modelArgs{Channel: "all", Feature: "deep", Gap: "untested"}, "j293"},
+		{modelArgs{Channel: "all", Board: "j293", Feature: "deep", Gap: "untested"}, "j293"},
 		{modelArgs{Channel: "all", Gap: "issue", Feature: "gpu"}, "j313"},
 		{modelArgs{Channel: "all", Gap: "unconfirmed", Feature: "wifi"}, "j313"},
 		{modelArgs{Gap: "kernel", Feature: "gpu", Bin: "mixed"}, "j313"},
@@ -102,6 +116,20 @@ func TestModelsExport(t *testing.T) {
 	}
 	if o := query(modelArgs{Channel: "all", Board: "j313", Gap: "untested"}); o.Models == nil || o.Count != 0 {
 		t.Fatalf("expected empty list, got %+v", o)
+	}
+	// Startup-enabled nodes count as enabled and must not appear as kernel gaps,
+	// while conditional startup-14 and startup-hdmi nodes still count as kernel gaps.
+	if o := query(modelArgs{Board: "j313", Feature: "dcp", Gap: "kernel"}); o.Count != 0 {
+		t.Fatalf("startup-enabled display counted as a kernel gap: %+v", o)
+	}
+	if o := query(modelArgs{Board: "j514m", Feature: "gpu", Gap: "kernel"}); o.Count != 1 || o.Models[0].Kernel["gpu"] != "startup-14" {
+		t.Fatalf("startup-14 GPU must count as a kernel gap: %+v", o)
+	}
+	if o := query(modelArgs{Board: "j775c", Feature: "dcp", Gap: "kernel"}); o.Count != 1 || o.Models[0].Kernel["dcp"] != "startup-hdmi" {
+		t.Fatalf("startup-hdmi display must count as a kernel gap: %+v", o)
+	}
+	if o := query(modelArgs{Board: "j775c", Feature: "gpu", Gap: "kernel"}); o.Count != 0 {
+		t.Fatalf("startup-enabled j775c GPU counted as a kernel gap: %+v", o)
 	}
 }
 
@@ -203,6 +231,16 @@ func TestModelsMCPAndCLISharePublicEvidence(t *testing.T) {
 	for _, tool := range tools.Tools {
 		if tool.Name == "lab_models" && tool.Annotations != nil {
 			readOnly = tool.Annotations.ReadOnlyHint && tool.OutputSchema != nil
+			if strings.Contains(tool.Description, "before boot") {
+				t.Errorf("lab_models description still claims before boot: %q", tool.Description)
+			}
+			if !strings.Contains(tool.Description, "switched on at startup") || !strings.Contains(tool.Description, "startup-14") || !strings.Contains(tool.Description, "startup-hdmi") {
+				t.Errorf("lab_models description missing startup semantics: %q", tool.Description)
+			}
+			schemaJSON, _ := json.Marshal(tool.OutputSchema)
+			if !strings.Contains(string(schemaJSON), "startup-14") || !strings.Contains(string(schemaJSON), "startup-hdmi") || !strings.Contains(string(schemaJSON), "startup_rules") {
+				t.Errorf("lab_models output schema missing startup docs: %s", schemaJSON)
+			}
 		}
 	}
 	if !readOnly {

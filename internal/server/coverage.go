@@ -51,7 +51,7 @@ func (s *Server) coverageSnapshot(force bool) (api.CoverageQueue, error) {
 		return api.CoverageQueue{}, err
 	}
 	if force || c.queue.Reconciled == "" || c.generation != p.Generation() || !slices.EqualFunc(c.channels, channels, func(a, b api.ChannelKernel) bool {
-		return a.Channel == b.Channel && a.Checked == b.Checked && a.SHA256 == b.SHA256 && a.Stale == b.Stale
+		return a.Channel == b.Channel && a.Checked == b.Checked && a.SHA256 == b.SHA256 && a.Aura == b.Aura && a.StartupRules == b.StartupRules && a.Stale == b.Stale && slices.Equal(a.Trees, b.Trees)
 	}) {
 		c.queue = reconcileCoverage(modelInventory(p, channels), channels)
 		c.queue.Reconciled = s.now().UTC().Format(time.RFC3339)
@@ -60,17 +60,21 @@ func (s *Server) coverageSnapshot(force bool) (api.CoverageQueue, error) {
 	return c.queue, nil
 }
 
-// Use only features with a corresponding enabled device-tree declaration.
-// Group channels shipping the same archive so one test can close both gaps.
+// Use only features enabled in the device tree or unconditionally switched on
+// at startup (conditional states such as startup-14 and startup-hdmi remain
+// kernel gaps). Group channels shipping the same archive and device-tree
+// states so one test can close both gaps.
 func reconcileCoverage(models []api.ModelSupport, channels []api.ChannelKernel) api.CoverageQueue {
 	q := api.CoverageQueue{Items: []api.CoverageTask{}, Unavailable: []string{}}
 	byBoard := make(map[string]api.ModelSupport)
 	for _, m := range models {
 		byBoard[m.Board] = m
 	}
-	type archive struct{ version, kernel, sha string }
-	groups := map[archive][]string{}
-	var releases []api.ChannelKernel
+	type group struct {
+		release  api.ChannelKernel
+		channels []string
+	}
+	var groups []group
 	for _, name := range []string{"stable", "rc", "edge"} {
 		i := slices.IndexFunc(channels, func(c api.ChannelKernel) bool { return c.Channel == name })
 		if i < 0 || channels[i].Stale || channels[i].Version == "" || channels[i].Kernel == "" || len(channels[i].Trees) == 0 {
@@ -78,13 +82,17 @@ func reconcileCoverage(models []api.ModelSupport, channels []api.ChannelKernel) 
 			continue
 		}
 		c := channels[i]
-		k := archive{c.Version, c.Kernel, c.SHA256}
-		if len(groups[k]) == 0 {
-			releases = append(releases, c)
+		g := slices.IndexFunc(groups, func(g group) bool {
+			return g.release.Version == c.Version && g.release.Kernel == c.Kernel && g.release.SHA256 == c.SHA256 && slices.Equal(g.release.Trees, c.Trees)
+		})
+		if g < 0 {
+			groups = append(groups, group{release: c, channels: []string{name}})
+		} else {
+			groups[g].channels = append(groups[g].channels, name)
 		}
-		groups[k] = append(groups[k], name)
 	}
-	for _, c := range releases {
+	for _, g := range groups {
+		c := g.release
 		for _, tree := range c.Trees {
 			m, ok := byBoard[tree.Board]
 			if !ok {
@@ -112,7 +120,7 @@ func reconcileCoverage(models []api.ModelSupport, channels []api.ChannelKernel) 
 					continue
 				}
 				q.Items = append(q.Items, api.CoverageTask{
-					Channels: groups[archive{c.Version, c.Kernel, c.SHA256}], Version: c.Version, Kernel: c.Kernel,
+					Channels: g.channels, Version: c.Version, Kernel: c.Kernel,
 					Board: m.Board, Model: m.Name, CPU: v.CPUCores, GPU: v.GPUCores, Bin: v.Bin, Reports: point.Reports, Gaps: gaps,
 				})
 			}
@@ -139,7 +147,7 @@ func coveragePriority(state string) int {
 func coverageGaps(tree api.BoardFile, book bool, point api.ModelPoint) []api.CoverageGap {
 	var gaps []api.CoverageGap
 	check := func(node, feature string, hands bool) {
-		if node != "listed" {
+		if node != "listed" && node != "startup" {
 			return
 		}
 		gap := api.CoverageGap{Feature: feature, State: "untested", NeedsPerson: hands}

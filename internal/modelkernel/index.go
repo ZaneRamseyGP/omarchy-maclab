@@ -38,13 +38,54 @@ func (i *Index) Channels() []ChannelKernel {
 	return i.channels
 }
 
-func (i *Index) put(c []ChannelKernel) {
+func (i *Index) put(channels []ChannelKernel) {
 	i.mu.Lock()
-	i.channels = c
+	i.channels = channels
 	i.mu.Unlock()
 }
 
 const repository = "https://pkgs.omarchy.org/"
+
+type cacheKey struct {
+	sha256 string
+	aura   string
+}
+
+type diskCache struct {
+	Rules    string          `json:"rules"`
+	Revision int             `json:"revision"`
+	Channels []ChannelKernel `json:"channels"`
+}
+
+func loadDiskCache(file string) ([]ChannelKernel, bool) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, false
+	}
+	var saved diskCache
+	if json.Unmarshal(data, &saved) != nil || saved.Rules != startupRulesAuraVersion || saved.Revision != startupRulesRevision {
+		return nil, false
+	}
+	for k := range saved.Channels {
+		saved.Channels[k].Stale = true
+	}
+	return saved.Channels, true
+}
+
+func saveDiskCache(file string, channels []ChannelKernel) error {
+	data, err := json.Marshal(diskCache{
+		Rules:    startupRulesAuraVersion,
+		Revision: startupRulesRevision,
+		Channels: channels,
+	})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(file+".tmp", data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(file+".tmp", file)
+}
 
 // Watch keeps the last successful inspection on disk for quick restarts.
 // Failed refreshes leave a dated, visibly stale entry. There is no invented
@@ -55,11 +96,7 @@ func (i *Index) Watch(ctx context.Context, dir string, logger *log.Logger, refre
 
 func (i *Index) watch(ctx context.Context, dir string, logger *log.Logger, base string, refreshed func()) {
 	file := filepath.Join(dir, "model-kernels.json")
-	var saved []ChannelKernel
-	if data, err := os.ReadFile(file); err == nil && json.Unmarshal(data, &saved) == nil {
-		for k := range saved {
-			saved[k].Stale = true
-		}
+	if saved, ok := loadDiskCache(file); ok {
 		i.put(saved)
 	}
 	client := &http.Client{Timeout: 2 * time.Minute}
@@ -71,15 +108,10 @@ func (i *Index) watch(ctx context.Context, dir string, logger *log.Logger, base 
 			return
 		}
 		i.put(next)
-		refreshed()
-		data, err := json.Marshal(next)
-		if err == nil {
-			err = os.WriteFile(file+".tmp", data, 0600)
+		if refreshed != nil {
+			refreshed()
 		}
-		if err == nil {
-			err = os.Rename(file+".tmp", file)
-		}
-		if err != nil {
+		if err := saveDiskCache(file, next); err != nil {
 			logger.Printf("Models kernel cache: %v", err)
 		}
 		select {
@@ -92,10 +124,10 @@ func (i *Index) watch(ctx context.Context, dir string, logger *log.Logger, base 
 
 func (i *Index) refresh(ctx context.Context, client *http.Client, base string, logger *log.Logger) []ChannelKernel {
 	old := map[string]ChannelKernel{}
-	byHash := map[string]ChannelKernel{}
+	byHash := map[cacheKey]ChannelKernel{}
 	for _, c := range i.Channels() {
 		old[c.Channel] = c
-		byHash[c.SHA256] = c
+		byHash[cacheKey{sha256: c.SHA256, aura: c.Aura}] = c
 	}
 	var out []ChannelKernel
 	for _, channel := range []string{"stable", "rc", "edge"} {
@@ -105,18 +137,24 @@ func (i *Index) refresh(ctx context.Context, client *http.Client, base string, l
 		release, err := readChannel(ctx, client, base+channel+"/aarch64/", byHash)
 		if err != nil {
 			logger.Printf("Models kernel %s: %v", channel, err)
-			release = old[channel]
-			if release.Kernel == "" {
+			prev := old[channel]
+			if prev.Kernel == "" {
 				continue
 			}
-			release.Stale = true
+			prev.Stale = true
+			out = append(out, prev)
 		} else {
+			if release.Aura == "" {
+				logger.Printf("Models kernel %s: aura package missing; startup rules (%s) not applied", channel, startupRulesAuraVersion)
+			} else if !release.StartupRules {
+				logger.Printf("Models kernel %s: aura %s differs from audited startup rules %s; startup rules not applied", channel, release.Aura, startupRulesAuraVersion)
+			}
 			release.Channel = channel
 			release.Stale = false
 			release.Checked = time.Now().UTC().Format(time.RFC3339)
-			byHash[release.SHA256] = release
+			byHash[cacheKey{sha256: release.SHA256, aura: release.Aura}] = release
+			out = append(out, release)
 		}
-		out = append(out, release)
 	}
 	return out
 }
@@ -128,7 +166,7 @@ var (
 
 // Never unpack files on the host or run package scripts. The archive must
 // match the repository digest. Both input and decompression are bounded.
-func readChannel(ctx context.Context, client *http.Client, base string, cached map[string]ChannelKernel) (ChannelKernel, error) {
+func readChannel(ctx context.Context, client *http.Client, base string, cached map[cacheKey]ChannelKernel) (ChannelKernel, error) {
 	var c ChannelKernel
 	get := func(name string, limit int64) ([]byte, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+name, nil)
@@ -155,7 +193,7 @@ func readChannel(ctx context.Context, client *http.Client, base string, cached m
 	}
 	var filename string
 	err = members(db, 32<<20, func(name string, r io.Reader) error {
-		if !strings.HasPrefix(name, "linux-aurora-") || !strings.HasSuffix(name, "/desc") {
+		if (!strings.HasPrefix(name, "linux-aurora-") && !strings.HasPrefix(name, "aura-")) || !strings.HasSuffix(name, "/desc") {
 			return nil
 		}
 		data, err := io.ReadAll(io.LimitReader(r, 64<<10))
@@ -167,8 +205,11 @@ func readChannel(ctx context.Context, client *http.Client, base string, cached m
 			k, v, _ := strings.Cut(field, "\n")
 			fields[k] = strings.TrimSpace(v)
 		}
-		if fields["%NAME%"] == "linux-aurora" {
+		switch fields["%NAME%"] {
+		case "linux-aurora":
 			c.Version, c.SHA256, filename = fields["%VERSION%"], fields["%SHA256SUM%"], fields["%FILENAME%"]
+		case "aura":
+			c.Aura = fields["%VERSION%"]
 		}
 		return nil
 	})
@@ -178,7 +219,10 @@ func readChannel(ctx context.Context, client *http.Client, base string, cached m
 	if !versionPattern.MatchString(c.Version) || filename != "linux-aurora-"+c.Version+"-aarch64.pkg.tar.zst" || len(c.SHA256) != 64 {
 		return c, errors.New("no valid linux-aurora entry")
 	}
-	if prev, ok := cached[c.SHA256]; ok && prev.Version == c.Version && prev.Kernel != "" && len(prev.Trees) > 0 && prev.Trees[0].Model != "" {
+	c.StartupRules = c.Aura == startupRulesAuraVersion
+	if prev, ok := cached[cacheKey{sha256: c.SHA256, aura: c.Aura}]; ok && prev.Version == c.Version && prev.Kernel != "" && len(prev.Trees) > 0 && prev.Trees[0].Model != "" {
+		prev.Aura = c.Aura
+		prev.StartupRules = c.StartupRules
 		return prev, nil
 	}
 	pkg, err := get(filename, 128<<20)
@@ -202,7 +246,7 @@ func readChannel(ctx context.Context, client *http.Client, base string, cached m
 			return err
 		}
 		f := BoardFile{Board: m[3], SoC: m[2]}
-		if err := inspect(data, &f); err != nil {
+		if err := inspect(data, &f, c.Aura); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 		c.Trees = append(c.Trees, f)
