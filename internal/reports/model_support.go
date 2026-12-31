@@ -24,10 +24,15 @@ var (
 // ModelKernelVersion requires one package identity before attributing
 // evidence to a channel or labelling the source build.
 func (r *Run) ModelKernelVersion() string {
+	return r.ModelPackageVersion("linux-aurora")
+}
+
+// ModelPackageVersion omits ambiguous package identities from source comparisons.
+func (r *Run) ModelPackageVersion(name string) string {
 	var version string
 	found := false
 	for _, pkg := range r.packages() {
-		if text(member(asObject(pkg), "name")) != "linux-aurora" {
+		if text(member(asObject(pkg), "name")) != name {
 			continue
 		}
 		if found {
@@ -117,6 +122,31 @@ func modelHistory(runs []*Run, passBefore func(*Run, string) *Run) []api.ModelPo
 			}
 			for _, source := range cell.Sources() {
 				ev.Sources = append(ev.Sources, source.PublicID)
+			}
+			if ev.State == "works" && len(cell.workingSources) != len(ev.Sources) {
+				for _, source := range cell.workingSources {
+					ev.WorkingSources = append(ev.WorkingSources, source.PublicID)
+				}
+			}
+			// Apply the same carry-forward, default-answer and agreement rules
+			// independently to the hands-on check. A passive pass on another
+			// machine or loader must not stand in for the person's answer.
+			if ev.State == "works" {
+				var required string
+				switch ev.Feature {
+				case "speakers":
+					required = "audio.speaker-tone"
+				case "touch-id":
+					required = "touch-id.unlock"
+				}
+				if required != "" {
+					hands := summaryCell(runs[:i+1], f.feature, required, false, passBefore)
+					if hands.State() == "works" {
+						for _, source := range hands.workingSources {
+							ev.HandsOnSources = append(ev.HandsOnSources, source.PublicID)
+						}
+					}
+				}
 			}
 			if f.check == "power.sleep-drain" && len(cell.Sources()) > 0 {
 				for _, c := range cell.Sources()[0].CountedChecks() {

@@ -12,6 +12,7 @@ type ModelsData struct {
 type BoardFile struct {
 	Board, SoC, Model         string
 	GPU, Display, WiFi, Sleep string
+	DisplayEndpoint           string `json:",omitempty"`
 }
 
 // ChannelKernel is the last package actually seen on a channel. Its
@@ -21,6 +22,8 @@ type BoardFile struct {
 type ChannelKernel struct {
 	Channel, Version, Kernel, SHA256, Checked string
 	Aura                                      string `json:",omitempty"`
+	UBoot                                     string `json:",omitempty"`
+	BootPackage                               string `json:",omitempty"`
 	StartupRules                              bool
 	Stale                                     bool
 	Trees                                     []BoardFile
@@ -39,10 +42,16 @@ type ModelEvidence struct {
 	Feature, State, Tentative, Measurement string
 	Verified                               bool
 	Sources                                []string
+	// WorkingSources excludes dissenting votes for loader repeat decisions.
+	// The public report list still includes all contributing evidence.
+	WorkingSources []string `json:"-"`
+	// A working sink or biometric service alone cannot confirm playback or unlock.
+	HandsOnSources []string `json:"-"`
 }
 
 type ModelSupport struct {
 	Board, Name, SoC, Bin, ReferenceSince string
+	Installer                             string               `json:",omitempty"`
 	Configurations                        []ModelConfiguration `json:",omitempty"`
 	Runs                                  []ModelRun
 	History                               []ModelPoint
@@ -79,5 +88,8 @@ type CoreEvidence struct {
 type ModelRun struct {
 	CoreEvidence
 	ID, Day, Kernel, Package, Omarchy, Tool string
+	Aura                                    string `json:",omitempty"`
+	UBoot                                   string `json:",omitempty"`
+	BootPackage                             string `json:",omitempty"`
 	Verified                                bool
 }

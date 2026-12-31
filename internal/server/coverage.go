@@ -51,7 +51,7 @@ func (s *Server) coverageSnapshot(force bool) (api.CoverageQueue, error) {
 		return api.CoverageQueue{}, err
 	}
 	if force || c.queue.Reconciled == "" || c.generation != p.Generation() || !slices.EqualFunc(c.channels, channels, func(a, b api.ChannelKernel) bool {
-		return a.Channel == b.Channel && a.Checked == b.Checked && a.SHA256 == b.SHA256 && a.Aura == b.Aura && a.StartupRules == b.StartupRules && a.Stale == b.Stale && slices.Equal(a.Trees, b.Trees)
+		return a.Channel == b.Channel && a.Checked == b.Checked && a.SHA256 == b.SHA256 && sameLoaders(a, b) && a.StartupRules == b.StartupRules && a.Stale == b.Stale && slices.Equal(a.Trees, b.Trees)
 	}) {
 		c.queue = reconcileCoverage(modelInventory(p, channels), channels)
 		c.queue.Reconciled = s.now().UTC().Format(time.RFC3339)
@@ -60,10 +60,11 @@ func (s *Server) coverageSnapshot(force bool) (api.CoverageQueue, error) {
 	return c.queue, nil
 }
 
-// Use only features enabled in the device tree or unconditionally switched on
-// at startup (conditional states such as startup-14 and startup-hdmi remain
-// kernel gaps). Group channels shipping the same archive and device-tree
-// states so one test can close both gaps.
+func sameLoaders(a, b api.ChannelKernel) bool {
+	return a.Aura == b.Aura && a.UBoot == b.UBoot && a.BootPackage == b.BootPackage
+}
+
+// Share work only for identical kernel packages, loaders and board states.
 func reconcileCoverage(models []api.ModelSupport, channels []api.ChannelKernel) api.CoverageQueue {
 	q := api.CoverageQueue{Items: []api.CoverageTask{}, Unavailable: []string{}}
 	byBoard := make(map[string]api.ModelSupport)
@@ -83,7 +84,7 @@ func reconcileCoverage(models []api.ModelSupport, channels []api.ChannelKernel) 
 		}
 		c := channels[i]
 		g := slices.IndexFunc(groups, func(g group) bool {
-			return g.release.Version == c.Version && g.release.Kernel == c.Kernel && g.release.SHA256 == c.SHA256 && slices.Equal(g.release.Trees, c.Trees)
+			return g.release.Version == c.Version && g.release.Kernel == c.Kernel && g.release.SHA256 == c.SHA256 && sameLoaders(g.release, c) && slices.Equal(g.release.Trees, c.Trees)
 		})
 		if g < 0 {
 			groups = append(groups, group{release: c, channels: []string{name}})
@@ -115,14 +116,28 @@ func reconcileCoverage(models []api.ModelSupport, channels []api.ChannelKernel) 
 						break
 					}
 				}
-				gaps := coverageGaps(tree, strings.HasPrefix(m.Name, "MacBook "), point)
+				gaps := coverageGaps(tree, m, point, c)
 				if len(gaps) == 0 {
 					continue
 				}
-				q.Items = append(q.Items, api.CoverageTask{
+				task := api.CoverageTask{
 					Channels: g.channels, Version: c.Version, Kernel: c.Kernel,
+					Aura: c.Aura, UBoot: c.UBoot, BootPackage: c.BootPackage, Installer: m.Installer,
 					Board: m.Board, Model: m.Name, CPU: v.CPUCores, GPU: v.GPUCores, Bin: v.Bin, Reports: point.Reports, Gaps: gaps,
-				})
+				}
+				// Both Neo variants have the same core counts. Keep the sensor
+				// check separate so any Neo can still take the other work.
+				if m.Board == "j700" {
+					if i := slices.IndexFunc(gaps, func(g api.CoverageGap) bool { return g.Feature == "touch-id" }); i >= 0 {
+						sensor := task
+						sensor.Gaps = []api.CoverageGap{gaps[i]}
+						q.Items = append(q.Items, sensor)
+						task.Gaps = slices.Delete(gaps, i, i+1)
+					}
+				}
+				if len(task.Gaps) > 0 {
+					q.Items = append(q.Items, task)
+				}
 			}
 		}
 	}
@@ -144,35 +159,121 @@ func coveragePriority(state string) int {
 	}
 }
 
-func coverageGaps(tree api.BoardFile, book bool, point api.ModelPoint) []api.CoverageGap {
-	var gaps []api.CoverageGap
-	check := func(node, feature string, hands bool) {
-		if node != "listed" && node != "startup" {
-			return
+// Keep the original verdict. Ask for a repeat when the only positive
+// sources used different loaders. Missing metadata cannot prove a mismatch.
+func differentLoader(m api.ModelSupport, ids []string, c api.ChannelKernel) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	for _, id := range ids {
+		i := slices.IndexFunc(m.Runs, func(r api.ModelRun) bool { return r.ID == id })
+		if i < 0 {
+			return false
 		}
-		gap := api.CoverageGap{Feature: feature, State: "untested", NeedsPerson: hands}
+		r := m.Runs[i]
+		if (c.Aura == "" || r.Aura == "" || c.Aura == r.Aura) && (c.UBoot == "" || r.UBoot == "" || c.UBoot == r.UBoot) {
+			return false
+		}
+	}
+	return true
+}
+
+func coverageGaps(tree api.BoardFile, m api.ModelSupport, point api.ModelPoint, c api.ChannelKernel) []api.CoverageGap {
+	// An empty placeholder tree supplies no basis for scheduling hardware tests.
+	if tree.GPU == "" && tree.Display == "" && tree.WiFi == "" && tree.Sleep == "" {
+		return nil
+	}
+	var gaps []api.CoverageGap
+	check := func(feature string, hands bool, condition string) {
+		gap := api.CoverageGap{Feature: feature, State: "untested", NeedsPerson: hands || condition != "", Condition: condition}
 		for _, ev := range point.Evidence {
 			if ev.Feature != feature {
 				continue
 			}
+			gap.Sources = ev.Sources
 			switch ev.State {
+			case "not-applicable":
+				if condition == "" {
+					return
+				}
 			case "works", "logged":
-				return
+				support := ev.Sources
+				if len(ev.WorkingSources) > 0 {
+					support = ev.WorkingSources
+				}
+				// Reports identify the package but do not attest the startup
+				// firmware, opt-in or HDMI scanout. Keep that path open even
+				// when the general feature works on the same build.
+				if strings.HasPrefix(condition, "startup-") {
+					break
+				}
+				if feature == "speakers" || feature == "touch-id" {
+					support = ev.HandsOnSources
+					if len(support) == 0 {
+						break
+					}
+				}
+				if !differentLoader(m, support, c) {
+					return
+				}
+				gap.State = "different-loader"
+				// A Verified passive result can exclude the Community reports
+				// that independently confirmed the hands-on check.
+				gap.Sources = slices.Clip(gap.Sources)
+				for _, id := range ev.HandsOnSources {
+					if !slices.Contains(gap.Sources, id) {
+						gap.Sources = append(gap.Sources, id)
+					}
+				}
 			case "regression", "fails", "missing", "partial", "unconfirmed":
-				gap.State, gap.Sources = ev.State, ev.Sources
+				if ev.State == "unconfirmed" && ev.Tentative == "not-applicable" {
+					if condition == "" {
+						return
+					}
+					break
+				}
+				gap.State, gap.Tentative = ev.State, ev.Tentative
 			}
 			break
 		}
 		gaps = append(gaps, gap)
 	}
-	check(tree.GPU, "gpu", false)
-	check(tree.Display, "dcp", false)
-	check(tree.WiFi, "wifi", false)
-	if book {
-		check(tree.Sleep, "sleep.lid-suspend", true)
-		check(tree.Sleep, "s2idle", true)
-		check(tree.Sleep, "deep", true)
+	controller := func(node, feature string, hands bool) {
+		switch node {
+		case "listed", "startup":
+			check(feature, hands, "")
+		case "startup-14", "startup-hdmi", "startup-25g83":
+			check(feature, true, node)
+		}
 	}
+	controller(tree.GPU, "gpu", false)
+	controller(tree.Display, "dcp", false)
+	controller(tree.WiFi, "wifi", false)
+	book := strings.HasPrefix(m.Name, "MacBook ")
+	if book {
+		// Ordinary lid suspend and light sleep can work without a deep sleep driver.
+		check("sleep.lid-suspend", true, "")
+		check("s2idle", true, "")
+		controller(tree.Sleep, "deep", true)
+		controller(tree.WiFi, "sleep.wifi-after-resume", true)
+		// The Neo has USB-C display output but no Thunderbolt host.
+		if m.Board != "j700" {
+			check("sleep.thunderbolt-after-resume", true, "")
+		}
+		check("power.sleep-drain", true, "")
+		check("sleep.clamshell", true, "")
+		if m.Board == "j700" {
+			check("touch-id", true, "touch-id-sensor")
+		} else {
+			check("touch-id", true, "")
+		}
+	}
+	check("speakers", true, "")
+	check("bluetooth", true, "")
+	if book || strings.HasPrefix(m.Name, "iMac ") {
+		check("microphones", true, "")
+	}
+	check("usb4-displays", true, "")
 	slices.SortStableFunc(gaps, func(a, b api.CoverageGap) int {
 		return cmp.Compare(coveragePriority(a.State), coveragePriority(b.State))
 	})
@@ -180,9 +281,10 @@ func coverageGaps(tree api.BoardFile, book bool, point api.ModelPoint) []api.Cov
 }
 
 type coverageMac struct {
-	name, kernel string
-	config       api.Configuration
-	ready        bool
+	name, kernel  string
+	config        api.Configuration
+	ready         bool
+	touchIDOnline bool
 }
 
 // Check the same window budget as a Known-good run, including the hardware
@@ -199,6 +301,7 @@ func (s *Server) coverageFleet(who actor) []coverageMac {
 		run := jobRun{s: s, v: v, j: &api.Job{Spec: spec, AccountID: who.AccountID}, boot: s.cfg.BootTimeout}
 		v.mu.Lock()
 		mac.kernel = v.d.KnownGood
+		mac.touchIDOnline = v.d.Facts.TouchIDOnline
 		mac.config, _ = v.configurationLocked()
 		mac.ready = v.coverageReadyLocked(&run)
 		v.mu.Unlock()
@@ -240,12 +343,17 @@ func availableCoverage(queue api.CoverageQueue, fleet []coverageMac) api.Coverag
 	for i := range queue.Items {
 		task := &queue.Items[i]
 		task.Devices = []string{}
-		match, kernel := false, false
+		needsSensor := task.Gaps[0].Condition == "touch-id-sensor"
+		match, sensor, kernel := false, false, false
 		for _, mac := range fleet {
 			if mac.config.Board != task.Board || task.CPU > 0 && (task.CPU != mac.config.CPU || task.GPU != mac.config.GPU) {
 				continue
 			}
 			match = true
+			if needsSensor && !mac.touchIDOnline {
+				continue
+			}
+			sensor = true
 			if mac.kernel != task.Kernel {
 				continue
 			}
@@ -257,6 +365,8 @@ func availableCoverage(queue api.CoverageQueue, fleet []coverageMac) api.Coverag
 		switch {
 		case !match:
 			task.Blocked = "no_matching_configuration"
+		case !sensor:
+			task.Blocked = "touch_id_sensor_unconfirmed"
 		case !kernel:
 			task.Blocked = "different_known_good_kernel"
 		case len(task.Devices) == 0:

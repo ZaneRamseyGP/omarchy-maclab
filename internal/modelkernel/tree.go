@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/omacom/omarchy-maclab/internal/api"
@@ -57,8 +58,8 @@ func inspect(data []byte, file *BoardFile, auraVersion string) error {
 	if err != nil {
 		return err
 	}
-	if auraVersion == startupRulesAuraVersion {
-		applyStartup(file, facts)
+	if auraVersion == startupRulesAuraVersion || auraVersion == legacyAuraVersion {
+		applyStartup(file, facts, auraVersion)
 	}
 	return nil
 }
@@ -94,7 +95,7 @@ func inspectRaw(data []byte, file *BoardFile) (treeFacts, error) {
 	}
 	var path []node
 	var root bool
-	var panelDisplay, anyDisplay string
+	var panelDisplay, anyDisplay, endpoint string
 	for len(b) >= 4 {
 		token := word(b)
 		b = b[4:]
@@ -146,10 +147,24 @@ func inspectRaw(data []byte, file *BoardFile) (treeFacts, error) {
 				} else if n.disabled {
 					facts.extDisplayCompat = append(facts.extDisplayCompat, n.compat...)
 				}
-				if !n.disabled {
-					anyDisplay = "listed"
-				} else if anyDisplay == "" {
-					anyDisplay = "disabled"
+				// Keep the endpoint with the controller supplying the mark.
+				// Do not let an off external engine relabel a live DCP.
+				kind := "dcp"
+				switch {
+				case hasAny(n.compat, "apple,t8152-dcp-iboot"):
+					kind = "iboot"
+				case hasAny(n.compat, "apple,dcpext") || slices.ContainsFunc(n.compat, func(s string) bool { return strings.HasSuffix(s, "-dcpext") }):
+					kind = "external"
+				}
+				state := "listed"
+				if n.disabled {
+					state = "disabled"
+				}
+				switch {
+				case anyDisplay == "" || anyDisplay == "disabled" && state == "listed":
+					anyDisplay, endpoint = state, kind
+				case anyDisplay == state && endpoint != kind:
+					endpoint = "multiple"
 				}
 			case strings.HasPrefix(n.name, "wifi@"):
 				if !n.disabled {
@@ -251,9 +266,9 @@ func inspectRaw(data []byte, file *BoardFile) (treeFacts, error) {
 		case 9: // FDT_END
 			if root && len(path) == 0 {
 				if panelDisplay != "" {
-					file.Display = panelDisplay
+					file.Display, file.DisplayEndpoint = panelDisplay, "panel"
 				} else {
-					file.Display = anyDisplay
+					file.Display, file.DisplayEndpoint = anyDisplay, endpoint
 				}
 				return facts, nil
 			}
