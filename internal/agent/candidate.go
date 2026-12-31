@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,9 +42,10 @@ const (
 )
 
 var (
-	reSHA256          = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	reCandidatePkg    = regexp.MustCompile(`^[A-Za-z0-9@._+-]+$`)
-	errStageUnchanged = errors.New("stage unchanged")
+	reSHA256             = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	reCandidatePkg       = regexp.MustCompile(`^[A-Za-z0-9@._+-]+$`)
+	errStageUnchanged    = errors.New("stage unchanged")
+	errCandidateLockBusy = errors.New("another candidate stage or cleanup is already in progress")
 )
 
 type stageUnchangedError struct{ err error }
@@ -79,10 +83,13 @@ const candidateRestoreStepsCtxr = `The Mac does not boot after a boot loader cha
 7. Reboot. The old boot loader starts the Mac's own system.`
 
 type candidateRecord struct {
-	Job        string `json:"job"`
-	Set        string `json:"set"`
-	BootLoader bool   `json:"boot_loader,omitempty"`
-	BootCtxr   bool   `json:"boot_ctxr,omitempty"`
+	Job             string `json:"job"`
+	Set             string `json:"set"`
+	BootLoader      bool   `json:"boot_loader,omitempty"`
+	BootCtxr        bool   `json:"boot_ctxr,omitempty"`
+	BootBinSHA256   string `json:"boot_bin_sha256,omitempty"`
+	BootCtxrSHA256  string `json:"boot_ctxr_sha256,omitempty"`
+	CandidateSHA256 string `json:"candidate_sha256,omitempty"`
 }
 
 // candidateHost is what a Candidate boot does to the Mac; tests fake Run.
@@ -142,7 +149,7 @@ func tryLockCandidateDir(dir string, create bool) (func(), error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errors.New("another candidate stage or cleanup is already in progress")
+			return nil, errCandidateLockBusy
 		}
 		return nil, fmt.Errorf("locking candidate state: %w", err)
 	}
@@ -474,6 +481,14 @@ func (h *candidateHost) writeJSONAtomicSync(path string, v any) error {
 // copyFileSync copies regular file src to dst via a unique sibling temp file,
 // refusing symlinks at src or dst and fsyncing both the file and parent dir.
 func (h *candidateHost) copyFileSync(src, dst, label string) error {
+	return h.copyFileSyncWithSHA(src, dst, label, "")
+}
+
+// copyFileSyncWithSHA copies regular file src to dst via a unique sibling temp
+// file, refusing symlinks at src or dst, optionally verifying the copied bytes
+// against wantSHA before renaming over dst, and fsyncing both the file and
+// parent dir.
+func (h *candidateHost) copyFileSyncWithSHA(src, dst, label, wantSHA string) error {
 	if err := requireRegularFile(src, label+" source"); err != nil {
 		return err
 	}
@@ -494,7 +509,14 @@ func (h *candidateHost) copyFileSync(src, dst, label string) error {
 		return err
 	}
 	tmp := out.Name()
-	if _, err = io.Copy(out, in); err == nil {
+	var sum io.Writer = out
+	var hasher interface{ Sum([]byte) []byte }
+	if wantSHA != "" {
+		sh := sha256.New()
+		sum = io.MultiWriter(out, sh)
+		hasher = sh
+	}
+	if _, err = io.Copy(sum, in); err == nil {
 		err = out.Sync()
 	}
 	if cerr := out.Close(); err == nil {
@@ -503,6 +525,12 @@ func (h *candidateHost) copyFileSync(src, dst, label string) error {
 	if err != nil {
 		os.Remove(tmp)
 		return err
+	}
+	if wantSHA != "" {
+		if got := hex.EncodeToString(hasher.Sum(nil)); got != wantSHA {
+			os.Remove(tmp)
+			return fmt.Errorf("%s sha256 mismatch (got %s, want %s); %s is unchanged", label, got, wantSHA, label)
+		}
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)
@@ -609,30 +637,38 @@ func (h *candidateHost) commitBootLoader(job, setName, built string, hasCtxr boo
 			return fmt.Errorf("staging %s: %w; boot.bin and %s are unchanged", bootCtxr, err, bootCtxr)
 		}
 	}
-	if err := h.copyFileSync(cur, prev, bootBinPrev); err != nil {
+	kgBootSHA, err := fileSHA256(cur)
+	if err != nil {
+		removeStaged()
+		return fmt.Errorf("hashing boot.bin: %w", err)
+	}
+	var kgCtxrSHA string
+	if hasCtxr {
+		kgCtxrSHA, err = fileSHA256(curCtxr)
+		if err != nil {
+			removeStaged()
+			return fmt.Errorf("hashing %s: %w", bootCtxr, err)
+		}
+	}
+	if err := h.copyFileSyncWithSHA(cur, prev, bootBinPrev, kgBootSHA); err != nil {
 		removeStaged()
 		return fmt.Errorf("keeping boot.bin: %w", err)
 	}
 	if hasCtxr {
-		if err := h.copyFileSync(curCtxr, prevCtxr, bootCtxrPrev); err != nil {
+		if err := h.copyFileSyncWithSHA(curCtxr, prevCtxr, bootCtxrPrev, kgCtxrSHA); err != nil {
 			removeStaged()
+			_ = h.removeBootBackups(false)
 			return fmt.Errorf("keeping %s: %w", bootCtxr, err)
 		}
 	}
-
-	// Persist the candidate record durably before replacing live boot files so
-	// candidate_cleanup always knows what to restore after power loss.
-	statePath := filepath.Join(h.WorkDir, candidateState)
-	if err := h.writeJSONAtomicSync(statePath, candidateRecord{
-		Job:        job,
-		Set:        setName,
-		BootLoader: true,
-		BootCtxr:   hasCtxr,
-	}); err != nil {
+	candSHA, err := fileSHA256(staged)
+	if err != nil {
 		removeStaged()
-		return err
+		_ = h.removeBootBackups(hasCtxr)
+		return fmt.Errorf("hashing %s: %w", bootBinStaged, err)
 	}
 
+	statePath := filepath.Join(h.WorkDir, candidateState)
 	removeStateDurable := func() error {
 		if rerr := os.Remove(statePath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return fmt.Errorf("removing %s: %w", candidateState, rerr)
@@ -643,16 +679,40 @@ func (h *candidateHost) commitBootLoader(job, setName, built string, hasCtxr boo
 		return nil
 	}
 
+	// Persist the candidate record durably before replacing live boot files so
+	// candidate_cleanup always knows what to restore after power loss.
+	if err := h.writeJSONAtomicSync(statePath, candidateRecord{
+		Job:             job,
+		Set:             setName,
+		BootLoader:      true,
+		BootCtxr:        hasCtxr,
+		BootBinSHA256:   kgBootSHA,
+		BootCtxrSHA256:  kgCtxrSHA,
+		CandidateSHA256: candSHA,
+	}); err != nil {
+		removeStaged()
+		// writeJSONAtomicSync may have renamed candidate.json into place before
+		// failing on fsync. Only remove backups once candidate.json is durably
+		// absent; otherwise candidate_cleanup needs the backups to clear it.
+		if serr := removeStateDurable(); serr != nil {
+			return errors.Join(err, serr)
+		}
+		_ = h.removeBootBackups(hasCtxr)
+		return err
+	}
+
 	rollbackBootBin := func(cause error) error {
 		if hasCtxr {
 			os.Remove(stagedCtxr)
 		}
-		if rerr := h.restoreBootFile(prev, cur, "boot.bin"); rerr != nil {
+		if rerr := h.restoreBootFileVerified(prev, cur, "boot.bin", kgBootSHA, "is still the candidate's"); rerr != nil {
 			if werr := h.writeJSONAtomicSync(statePath, candidateRecord{
-				Job:        job,
-				Set:        setName,
-				BootLoader: true,
-				BootCtxr:   false,
+				Job:             job,
+				Set:             setName,
+				BootLoader:      true,
+				BootCtxr:        false,
+				BootBinSHA256:   kgBootSHA,
+				CandidateSHA256: candSHA,
 			}); werr != nil {
 				return errors.Join(cause, rerr, werr)
 			}
@@ -662,17 +722,22 @@ func (h *candidateHost) commitBootLoader(job, setName, built string, hasCtxr boo
 		if serr := removeStateDurable(); serr != nil {
 			return errors.Join(restored, serr)
 		}
+		_ = h.removeBootBackups(hasCtxr)
 		return restored
 	}
 
 	rollbackBoth := func(cause error) error {
-		if rerr := h.restoreBootLoader(true); rerr != nil {
+		if rerr := errors.Join(
+			h.restoreBootFileVerified(prev, cur, "boot.bin", kgBootSHA, "is still the candidate's"),
+			h.restoreBootFileVerified(prevCtxr, curCtxr, bootCtxr, kgCtxrSHA, "is still the candidate's"),
+		); rerr != nil {
 			return errors.Join(cause, rerr)
 		}
 		restored := fmt.Errorf("%w; boot.bin and %s restored", cause, bootCtxr)
 		if serr := removeStateDurable(); serr != nil {
 			return errors.Join(restored, serr)
 		}
+		_ = h.removeBootBackups(true)
 		return restored
 	}
 
@@ -681,6 +746,7 @@ func (h *candidateHost) commitBootLoader(job, setName, built string, hasCtxr boo
 		if serr := removeStateDurable(); serr != nil {
 			return errors.Join(err, serr)
 		}
+		_ = h.removeBootBackups(hasCtxr)
 		return err
 	}
 	if err := h.sync(cur); err != nil {
@@ -704,33 +770,427 @@ func (h *candidateHost) commitBootLoader(job, setName, built string, hasCtxr boo
 }
 
 func (h *candidateHost) restoreBootFile(prev, dst, label string) error {
+	return h.restoreBootFileVerified(prev, dst, label, "", "is still the candidate's")
+}
+
+func (h *candidateHost) restoreBootFileVerified(prev, dst, label, wantSHA, liveState string) error {
 	if err := requireRegularFile(prev, label+" backup"); err != nil {
-		return fmt.Errorf("putting the known-good %s back: %w; %s is still the candidate's", label, err, label)
+		return fmt.Errorf("putting the known-good %s back: %w; %s %s", label, err, label, liveState)
 	}
-	if err := h.copyFileSync(prev, dst, label); err != nil {
+	if err := h.copyFileSyncWithSHA(prev, dst, label, wantSHA); err != nil {
 		return fmt.Errorf("putting the known-good %s back: %w", label, err)
 	}
 	return nil
 }
 
-// restoreBootLoader puts the known-good boot.bin (kept as boot-prev.bin) and,
-// when swapped, boot-ctxr.bin (kept as boot-ctxr-prev.bin) back in place.
-func (h *candidateHost) restoreBootLoader(restoreCtxr bool) error {
-	errs := []error{
-		h.restoreBootFile(
-			filepath.Join(h.M1N1Dir, bootBinPrev),
-			filepath.Join(h.M1N1Dir, "boot.bin"),
-			"boot.bin",
-		),
+func (h *candidateHost) restoreLegacyBootFile(prev, dst, label string) error {
+	if _, err := os.Lstat(prev); errors.Is(err, os.ErrNotExist) {
+		statePath := filepath.Join(h.WorkDir, candidateState)
+		return fmt.Errorf("putting the known-good %s back: %s backup is missing for legacy %s (no recorded boot hashes); verify %s on the ESP is healthy and remove %s manually if already restored: %w",
+			label, label, candidateState, label, statePath, err)
 	}
-	if restoreCtxr {
-		errs = append(errs, h.restoreBootFile(
+	return h.restoreBootFile(prev, dst, label)
+}
+
+// restoreBootFileForRecord restores dst from prev using the hashes recorded in
+// candidate.json. When hashes are present:
+//   - a live file matching kgSHA is already restored (prev need not exist),
+//     but dst and its parent directory are still synced so a retry after an
+//     earlier post-rename sync failure confirms durability before
+//     candidate.json and backups are removed;
+//   - a live file matching candSHA, missing, or zero-byte is restored from
+//     prev after verifying the copied backup bytes against kgSHA (when set)
+//     before renaming over dst;
+//   - a non-empty live file matching neither (e.g. replaced by a newer image
+//     after an earlier cleanup, before a root snapshot resurrected
+//     candidate.json) is left untouched, logged, and returned as a non-fatal
+//     note so labd can record it as a job event while a stale backup never
+//     overwrites the live file.
+//
+// Legacy records without recorded hashes fall back to restoreLegacyBootFile.
+func (h *candidateHost) restoreBootFileForRecord(job, prev, dst, label, kgSHA, candSHA string) (string, error) {
+	if kgSHA == "" && candSHA == "" {
+		return "", h.restoreLegacyBootFile(prev, dst, label)
+	}
+	info, err := os.Lstat(dst)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", h.restoreBootFileVerified(prev, dst, label, kgSHA, "is missing")
+	}
+	if err != nil {
+		return "", fmt.Errorf("checking %s: %w", label, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("putting the known-good %s back: %s is not a regular file", label, label)
+	}
+	if info.Size() == 0 {
+		return "", h.restoreBootFileVerified(prev, dst, label, kgSHA, "is empty")
+	}
+	liveSHA, err := fileSHA256(dst)
+	if err != nil {
+		return "", fmt.Errorf("hashing %s: %w", label, err)
+	}
+	if kgSHA != "" && liveSHA == kgSHA {
+		if err := h.sync(dst); err != nil {
+			return "", fmt.Errorf("putting the known-good %s back: %w", label, err)
+		}
+		if err := h.sync(filepath.Dir(dst)); err != nil {
+			return "", fmt.Errorf("putting the known-good %s back: %w", label, err)
+		}
+		return "", nil
+	}
+	if candSHA != "" && liveSHA == candSHA {
+		return "", h.restoreBootFileVerified(prev, dst, label, kgSHA, "is still the candidate's")
+	}
+	note := fmt.Sprintf("skipping %s restore for candidate job %s: live image does not match candidate or recorded known-good hash", label, job)
+	log.Print(note)
+	return note, nil
+}
+
+// restoreBootLoaderRecord restores the live boot files recorded in rec. Shared
+// by candidate_cleanup and lab-agent leave so both handle a resurrected
+// candidate.json safely without overwriting a known-good or newer live image.
+func (h *candidateHost) restoreBootLoaderRecord(rec candidateRecord) ([]string, error) {
+	var notes []string
+	var errs []error
+	note, err := h.restoreBootFileForRecord(
+		rec.Job,
+		filepath.Join(h.M1N1Dir, bootBinPrev),
+		filepath.Join(h.M1N1Dir, "boot.bin"),
+		"boot.bin",
+		rec.BootBinSHA256,
+		rec.CandidateSHA256,
+	)
+	if note != "" {
+		notes = append(notes, note)
+	}
+	if err != nil {
+		errs = append(errs, err)
+	}
+	if rec.BootCtxr {
+		note, err := h.restoreBootFileForRecord(
+			rec.Job,
 			filepath.Join(h.M1N1Dir, bootCtxrPrev),
 			filepath.Join(h.M1N1Dir, bootCtxr),
 			bootCtxr,
-		))
+			rec.BootCtxrSHA256,
+			rec.CandidateSHA256,
+		)
+		if note != "" {
+			notes = append(notes, note)
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return notes, errors.Join(errs...)
+}
+
+var labM1N1TempTargets = []string{
+	"boot.bin",
+	bootCtxr,
+	bootBinPrev,
+	bootBinStaged,
+	bootCtxrPrev,
+	bootCtxrStaged,
+}
+
+// isLabM1N1Leftover reports whether name is a lab-staged backup, candidate
+// image, or atomic-write temp file in <esp>/m1n1/. Live boot.bin and
+// boot-ctxr.bin and any non-lab files return false.
+func isLabM1N1Leftover(name string) bool {
+	switch name {
+	case bootBinPrev, bootBinStaged, bootCtxrPrev, bootCtxrStaged:
+		return true
+	}
+	for _, base := range labM1N1TempTargets {
+		prefix := "." + base + "."
+		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".new") && len(name) > len(prefix)+len(".new") {
+			return true
+		}
+	}
+	return false
+}
+
+func liveBootForBackup(name string) (string, bool) {
+	switch name {
+	case bootBinPrev:
+		return "boot.bin", true
+	case bootCtxrPrev:
+		return bootCtxr, true
+	default:
+		return "", false
+	}
+}
+
+// filesByteEqualRegular reports whether a and b are both regular files with
+// identical contents. When false, reason explains why.
+func filesByteEqualRegular(a, b string) (bool, string) {
+	ia, err := os.Lstat(a)
+	if err != nil {
+		return false, err.Error()
+	}
+	if !ia.Mode().IsRegular() {
+		return false, "backup is not a regular file"
+	}
+	ib, err := os.Lstat(b)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, "live file is missing"
+	}
+	if err != nil {
+		return false, err.Error()
+	}
+	if !ib.Mode().IsRegular() {
+		return false, "live file is not a regular file"
+	}
+	if ia.Size() != ib.Size() {
+		return false, fmt.Sprintf("size differs from live file (%d vs %d bytes)", ia.Size(), ib.Size())
+	}
+	fa, err := os.Open(a)
+	if err != nil {
+		return false, err.Error()
+	}
+	defer fa.Close()
+	fb, err := os.Open(b)
+	if err != nil {
+		return false, err.Error()
+	}
+	defer fb.Close()
+	bufA := make([]byte, 64<<10)
+	bufB := make([]byte, 64<<10)
+	for {
+		na, ea := io.ReadFull(fa, bufA)
+		nb, eb := io.ReadFull(fb, bufB)
+		if na != nb || !bytes.Equal(bufA[:na], bufB[:nb]) {
+			return false, "differs from live file"
+		}
+		if (ea == io.EOF && eb == io.EOF) || (ea == io.ErrUnexpectedEOF && eb == io.ErrUnexpectedEOF) {
+			return true, ""
+		}
+		if ea != nil {
+			return false, ea.Error()
+		}
+		if eb != nil {
+			return false, eb.Error()
+		}
+	}
+}
+
+// sweepM1N1LeftoversWithSync deletes regular lab-staged leftovers in m1n1Dir
+// and fsyncs m1n1Dir if anything was removed. Backup files (boot-prev.bin and
+// boot-ctxr-prev.bin) are deleted only when byte-identical to their live file;
+// if a backup differs or its live file is missing or unreadable, it is kept
+// and logged without returning an error. Callers must already hold the
+// candidate lock and know that candidate.json is durably absent.
+func sweepM1N1LeftoversWithSync(m1n1Dir string, syncFn func(string) error) error {
+	if m1n1Dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(m1n1Dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var errs []error
+	removed := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isLabM1N1Leftover(name) {
+			continue
+		}
+		p := filepath.Join(m1n1Dir, name)
+		info, lerr := os.Lstat(p)
+		if errors.Is(lerr, os.ErrNotExist) {
+			continue
+		}
+		if lerr != nil {
+			errs = append(errs, lerr)
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if liveName, isBackup := liveBootForBackup(name); isBackup {
+			livePath := filepath.Join(m1n1Dir, liveName)
+			if eq, reason := filesByteEqualRegular(p, livePath); !eq {
+				log.Printf("keeping unowned %s in %s: %s (%s)", name, m1n1Dir, reason, liveName)
+				continue
+			}
+		}
+		if rerr := os.Remove(p); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			errs = append(errs, rerr)
+			continue
+		}
+		removed = true
+	}
+	if removed {
+		if syncFn == nil {
+			syncFn = syncFile
+		}
+		if serr := syncFn(m1n1Dir); serr != nil {
+			errs = append(errs, serr)
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// removeBootBackupsForRecord deletes the backup files created for rec
+// (boot-prev.bin and, when rec.BootCtxr, boot-ctxr-prev.bin) after live files
+// have been restored and candidate.json has been durably removed. When rec
+// carries known-good hashes, a backup is removed only if both the backup and
+// its corresponding live file match rec's hash; otherwise the backup is kept
+// and logged so another job's recovery copy is never deleted.
+func (h *candidateHost) removeBootBackupsForRecord(rec candidateRecord) error {
+	if h.M1N1Dir == "" {
+		return nil
+	}
+	type backupCheck struct {
+		name     string
+		liveName string
+		wantSHA  string
+	}
+	checks := []backupCheck{{name: bootBinPrev, liveName: "boot.bin", wantSHA: rec.BootBinSHA256}}
+	if rec.BootCtxr {
+		checks = append(checks, backupCheck{name: bootCtxrPrev, liveName: bootCtxr, wantSHA: rec.BootCtxrSHA256})
+	}
+	var errs []error
+	removed := false
+	for _, bc := range checks {
+		p := filepath.Join(h.M1N1Dir, bc.name)
+		info, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		live := filepath.Join(h.M1N1Dir, bc.liveName)
+		if bc.wantSHA != "" {
+			gotSHA, herr := fileSHA256(p)
+			if herr != nil {
+				errs = append(errs, herr)
+				continue
+			}
+			if gotSHA != bc.wantSHA {
+				log.Printf("keeping %s in %s: hash does not match candidate job %s backup", bc.name, h.M1N1Dir, rec.Job)
+				continue
+			}
+			liveInfo, lerr := os.Lstat(live)
+			if errors.Is(lerr, os.ErrNotExist) || (lerr == nil && (!liveInfo.Mode().IsRegular() || liveInfo.Size() == 0)) {
+				log.Printf("keeping %s in %s: live %s does not match candidate job %s known-good image", bc.name, h.M1N1Dir, bc.liveName, rec.Job)
+				continue
+			}
+			if lerr != nil {
+				errs = append(errs, lerr)
+				continue
+			}
+			liveSHA, herr := fileSHA256(live)
+			if herr != nil {
+				errs = append(errs, herr)
+				continue
+			}
+			if liveSHA != bc.wantSHA {
+				log.Printf("keeping %s in %s: live %s does not match candidate job %s known-good image", bc.name, h.M1N1Dir, bc.liveName, rec.Job)
+				continue
+			}
+		} else if eq, reason := filesByteEqualRegular(p, live); !eq {
+			log.Printf("keeping %s in %s: %s", bc.name, h.M1N1Dir, reason)
+			continue
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+			continue
+		}
+		removed = true
+	}
+	if removed {
+		if err := h.sync(h.M1N1Dir); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// removeBootBackups deletes the backup files created for a boot loader swap
+// (boot-prev.bin and, when hasCtxr, boot-ctxr-prev.bin) after the live boot
+// files have been restored and candidate.json has been durably removed.
+func (h *candidateHost) removeBootBackups(hasCtxr bool) error {
+	return h.removeBootBackupsForRecord(candidateRecord{BootCtxr: hasCtxr})
+}
+
+// tryLockCandidateSweep acquires a non-blocking candidate lock when workDir is
+// set. When another candidate stage or cleanup holds the lock, locked is false
+// and err is nil so callers can skip sweeping cleanly.
+func tryLockCandidateSweep(workDir string) (unlock func(), locked bool, err error) {
+	if workDir == "" {
+		return func() {}, true, nil
+	}
+	unlock, err = tryLockCandidateDir(workDir, false)
+	if err != nil {
+		if errors.Is(err, errCandidateLockBusy) {
+			return func() {}, false, nil
+		}
+		return func() {}, false, err
+	}
+	return unlock, true, nil
+}
+
+// sweepUnownedM1N1LeftoversLocked removes lab-staged leftovers in m1n1Dir when
+// not booted on a candidate subvolume and candidate.json is durably absent.
+// Callers must already hold the candidate lock on workDir.
+func sweepUnownedM1N1LeftoversLocked(workDir, m1n1Dir, cmdline string, syncFn func(string) error) error {
+	if workDir == "" || m1n1Dir == "" || IsCandidateBoot(cmdline) {
+		return nil
+	}
+	if _, err := os.Lstat(filepath.Join(workDir, candidateState)); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if syncFn == nil {
+		syncFn = syncFile
+	}
+	if _, err := os.Stat(workDir); err == nil {
+		if serr := syncFn(workDir); serr != nil {
+			return fmt.Errorf("syncing %s before sweeping %s: %w", workDir, m1n1Dir, serr)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return sweepM1N1LeftoversWithSync(m1n1Dir, syncFn)
+}
+
+// readCandidateOwnership reports whether candidate state is active (either
+// because this boot is running on @lab-candidate, whose WorkDir snapshot lacks
+// @'s candidate.json, or because candidate.json exists in workDir), the owning
+// job ID when known, and an error if candidate.json exists on disk but cannot
+// be read or parsed. Callers that sweep stage directories or ESP files must
+// hold the candidate lock across this check and the deletions.
+func readCandidateOwnership(workDir, cmdline string) (active bool, job string, err error) {
+	if IsCandidateBoot(cmdline) {
+		return true, jobTag(cmdline), nil
+	}
+	if workDir == "" {
+		return false, "", nil
+	}
+	b, rerr := os.ReadFile(filepath.Join(workDir, candidateState))
+	if errors.Is(rerr, os.ErrNotExist) {
+		return false, "", nil
+	}
+	if rerr != nil {
+		return true, "", fmt.Errorf("reading %s: %w", candidateState, rerr)
+	}
+	var rec candidateRecord
+	if uerr := json.Unmarshal(b, &rec); uerr != nil {
+		return true, "", fmt.Errorf("parsing %s: %w", candidateState, uerr)
+	}
+	if rec.Job == "" {
+		return true, "", fmt.Errorf("incomplete %s: missing job", candidateState)
+	}
+	return true, rec.Job, nil
 }
 
 // reM1N1Option is a line update-m1n1 appends from m1n1.conf.
@@ -1138,12 +1598,18 @@ func (h *candidateHost) armLabBoot(ctx context.Context, job string, write func(d
 // cleanup removes the candidate's entry and, unless kept, its subvolume, and
 // puts the known-good boot loader back after a set that changed it.
 func (h *candidateHost) cleanup(ctx context.Context, job string, keep bool) error {
+	_, err := h.cleanupResult(ctx, job, keep)
+	return err
+}
+
+func (h *candidateHost) cleanupResult(ctx context.Context, job string, keep bool) (api.CandidateCleanupResult, error) {
+	var res api.CandidateCleanupResult
 	if IsCandidateBoot(h.Cmdline) {
-		return errors.New("refusing candidate_cleanup while booted on a candidate")
+		return res, errors.New("refusing candidate_cleanup while booted on a candidate")
 	}
 	unlock, err := h.lockCandidate(ctx)
 	if err != nil {
-		return err
+		return res, err
 	}
 	defer unlock()
 	var errs []error
@@ -1174,8 +1640,10 @@ func (h *candidateHost) cleanup(ctx context.Context, job string, keep bool) erro
 		}
 	}
 	if restoreNeeded {
-		if err := h.restoreBootLoader(rec.BootCtxr); err != nil {
-			errs = append(errs, err)
+		notes, rerr := h.restoreBootLoaderRecord(rec)
+		res.Notes = append(res.Notes, notes...)
+		if rerr != nil {
+			errs = append(errs, rerr)
 			removeState = false
 		}
 	}
@@ -1244,6 +1712,10 @@ func (h *candidateHost) cleanup(ctx context.Context, job string, keep bool) erro
 			errs = append(errs, err)
 		} else if serr := h.sync(filepath.Dir(statePath)); serr != nil {
 			errs = append(errs, serr)
+		} else if restoreNeeded {
+			if berr := h.removeBootBackupsForRecord(rec); berr != nil {
+				errs = append(errs, berr)
+			}
 		}
 	} else if !otherJob && len(errs) == 0 {
 		// Confirm any prior unlinking of candidate.json in WorkDir is durable
@@ -1252,7 +1724,7 @@ func (h *candidateHost) cleanup(ctx context.Context, job string, keep bool) erro
 			errs = append(errs, serr)
 		}
 	}
-	return errors.Join(errs...)
+	return res, errors.Join(errs...)
 }
 
 // candidateHost for this Mac: Limine only, as the UKI one-shot needs it.
@@ -1346,12 +1818,12 @@ func (l *Linux) ArmCandidateLabBoot(ctx context.Context, entry string, write fun
 	return h.armLabBoot(ctx, job, write)
 }
 
-func (l *Linux) CleanupCandidate(ctx context.Context, job string, keep bool) error {
+func (l *Linux) CleanupCandidate(ctx context.Context, job string, keep bool) (api.CandidateCleanupResult, error) {
 	h, err := l.candidateHost()
 	if err != nil {
-		return err
+		return api.CandidateCleanupResult{}, err
 	}
-	return h.cleanup(ctx, job, keep)
+	return h.cleanupResult(ctx, job, keep)
 }
 
 var reJobFileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
@@ -1381,7 +1853,7 @@ type candidateSystem interface {
 	StageCandidate(context.Context, string, api.CandidateStageArgs, Fetcher) (api.CandidateStageResult, error)
 	CheckCandidate(context.Context, api.CandidateCheckArgs) (api.CandidateCheck, error)
 	CandidateResult(context.Context) (api.CandidateFailure, error)
-	CleanupCandidate(context.Context, string, bool) error
+	CleanupCandidate(context.Context, string, bool) (api.CandidateCleanupResult, error)
 }
 
 func (a *Agent) candidate(ctx context.Context, c api.Command) (any, error) {
@@ -1431,6 +1903,6 @@ func (a *Agent) candidate(ctx context.Context, c api.Command) (any, error) {
 		if err := json.Unmarshal(args, &s); err != nil {
 			return nil, err
 		}
-		return nil, cs.CleanupCandidate(ctx, c.JobID, s.Keep)
+		return cs.CleanupCandidate(ctx, c.JobID, s.Keep)
 	}
 }

@@ -50,6 +50,7 @@ type jobRun struct {
 	candidateCleanupPending bool          // candidate staged and not yet cleaned up after cancel/reboot
 	candidateBootLoader     bool          // candidate swapped the boot loader
 	bootLoaderRestoreFailed bool          // restoring/cleaning up a candidate failed; cancel must not hide it
+	preCleanupFailed        bool          // pre-job or between-stage-attempt CmdCleanup{All: true} failed; keep dirty for idle cleanup retry
 
 	omtRef           []byte // a known-good run's omarchy-m-test reference, written only if the job passes
 	dmesgBaseline    []byte // a baseline's dmesg-errors.txt, written only if the baseline passes
@@ -139,9 +140,13 @@ func (s *Server) deviceLoop(v *dev) {
 				candInFlight := false
 				if candJob != "" {
 					if d := v.snapshot(); d.Health.JobTag == "" && d.BootID != "" {
-						candErr = v.callNoteOn(s.ctx, d.BootID, api.CmdCandidateCleanup, candJob, api.CandidateCleanupArgs{}, wait, nil, nil)
+						var cres api.CandidateCleanupResult
+						candErr = v.callNoteOn(s.ctx, d.BootID, api.CmdCandidateCleanup, candJob, api.CandidateCleanupArgs{}, wait, &cres, nil)
 						lastErr = candErr
 						if candErr == nil {
+							for _, note := range cres.Notes {
+								s.log.Printf("%s: candidate cleanup %s: %s", d.Name, candJob, note)
+							}
 							v.mu.Lock()
 							if v.d.PendingCandidateJob == candJob {
 								v.d.PendingCandidateJob = ""
@@ -561,7 +566,11 @@ func (s *Server) runJobAsked(ctx context.Context, v *dev, j *api.Job, c *jobCanc
 			r.finish(api.OutcomeInfra, "prior candidate "+priorCandJob+" is still pending cleanup and the Mac is not on its known-good boot")
 			return
 		}
-		if err := v.callNoteOn(ctx, d.BootID, api.CmdCandidateCleanup, priorCandJob, api.CandidateCleanupArgs{}, 5*time.Minute, nil, nil); err == nil {
+		var cres api.CandidateCleanupResult
+		if err := v.callNoteOn(ctx, d.BootID, api.CmdCandidateCleanup, priorCandJob, api.CandidateCleanupArgs{}, 5*time.Minute, &cres, nil); err == nil {
+			for _, note := range cres.Notes {
+				r.ev("removing prior candidate %s: %s", priorCandJob, note)
+			}
 			v.mu.Lock()
 			if v.d.PendingCandidateJob == priorCandJob {
 				v.d.PendingCandidateJob = ""
@@ -586,6 +595,12 @@ func (s *Server) runJobAsked(ctx context.Context, v *dev, j *api.Job, c *jobCanc
 	} else if taggedAtStart {
 		r.finish(api.OutcomeInfra, "could not restore the known-good kernel before the job: cleanup: "+err.Error())
 		return
+	} else {
+		r.ev("cleanup before the job failed: %v", err)
+		r.preCleanupFailed = true
+		v.mu.Lock()
+		v.dirty = true
+		v.mu.Unlock()
 	}
 
 	outcome, summary := r.execute(ctx)
@@ -635,7 +650,8 @@ func (s *Server) runJobAsked(ctx context.Context, v *dev, j *api.Job, c *jobCanc
 		}
 		if r.candidateCleanupPending {
 			if d := v.snapshot(); d.Health.JobTag == "" && d.BootID != "" && d.State != api.StateNeedsHands {
-				if err := v.callNoteOn(rctx, d.BootID, api.CmdCandidateCleanup, j.ID, api.CandidateCleanupArgs{}, 5*time.Minute, nil, nil); err != nil {
+				var cres api.CandidateCleanupResult
+				if err := v.callNoteOn(rctx, d.BootID, api.CmdCandidateCleanup, j.ID, api.CandidateCleanupArgs{}, 5*time.Minute, &cres, nil); err != nil {
 					r.ev("removing the candidate: %v", err)
 					if outcome == api.OutcomePass || r.candidateBootLoader {
 						outcome = api.OutcomeInfra
@@ -648,6 +664,9 @@ func (s *Server) runJobAsked(ctx context.Context, v *dev, j *api.Job, c *jobCanc
 						}
 					}
 				} else {
+					for _, note := range cres.Notes {
+						r.ev("removing the candidate: %s", note)
+					}
 					r.candidateCleanupPending = false
 					r.candidateBootLoader = false
 					v.mu.Lock()
@@ -655,7 +674,7 @@ func (s *Server) runJobAsked(ctx context.Context, v *dev, j *api.Job, c *jobCanc
 						v.d.PendingCandidateJob = ""
 						v.saveLocked()
 					}
-					if restoreErr == nil && v.d.PendingCandidateJob == "" {
+					if restoreErr == nil && v.d.PendingCandidateJob == "" && !r.preCleanupFailed {
 						v.dirty = false
 					}
 					v.mu.Unlock()
@@ -1241,9 +1260,13 @@ func (r *jobRun) stage(ctx context.Context, args api.StageArgs) (sr api.StageRes
 			return sr, api.OutcomeStageFailed, fmt.Sprintf("couldn't stage: %s (%d attempts failed)%s", reason, attempts, how)
 		}
 		last = errText(reason)
-		// what the failed attempt left behind may be what is in the way
-		if err := r.v.call(ctx, api.CmdCleanup, r.j.ID, api.CleanupArgs{}, 2*time.Minute, nil); err != nil {
+		// what the failed attempt or earlier leftovers left behind may be what is in the way
+		if err := r.v.call(ctx, api.CmdCleanup, r.j.ID, api.CleanupArgs{All: true}, 2*time.Minute, nil); err != nil {
 			r.ev("cleanup after the failed attempt: %v", err)
+			r.preCleanupFailed = true
+			r.v.mu.Lock()
+			r.v.dirty = true
+			r.v.mu.Unlock()
 		}
 		r.ev("staging again in %s", stageBackoff[n-1])
 		select {
@@ -1903,7 +1926,7 @@ func (r *jobRun) restore(ctx context.Context) error {
 		return fmt.Errorf("cleanup: %w", err)
 	}
 	v.mu.Lock()
-	if v.d.PendingCandidateJob == "" {
+	if v.d.PendingCandidateJob == "" && !r.preCleanupFailed {
 		v.dirty = false
 	}
 	v.mu.Unlock()
